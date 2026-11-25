@@ -75,9 +75,10 @@ What happens, in order:
 3. The command runs in that clone as the `agent` account.
 4. What the agent committed is pushed to `refs/heads/agent/<task>` with the same token,
    which is then removed from the guest and revoked. Uncommitted changes are reported and
-   left in the clone, not committed on the agent's behalf. So are commits on any other
-   branch, or on a detached HEAD: only `agent/<task>` leaves, so the run names where the
-   clone actually is and refuses to publish instead of leaving the work behind silently.
+   left in the clone, not committed on the agent's behalf. So are commits on another
+   branch that `agent/<task>` does not carry, or on a detached HEAD: only `agent/<task>`
+   leaves, so the run names where the clone actually is and refuses to publish instead of
+   leaving the work behind silently.
 5. You review the branch as an ordinary pull request and merge or discard it.
 
 `--task NAME` names the work area and the branch instead of generating `crew-<hex>`, which
@@ -294,7 +295,8 @@ $ crew-sandbox check redteam --workspace /path/to/repo --redteam-log redteam.log
 ### What a run reports
 
 Every phase prints one line per assertion it reaches, so these counts are what a healthy
-run prints. With one expected tool and every input supplied, `check all` prints 85:
+run prints. With one expected tool and every input supplied, `check all` prints 86, or 88
+when it is given `--repository` and the two extra `guest` assertions that adds:
 
 | Phase | Assertions | Needs |
 | --- | --- | --- |
@@ -303,7 +305,7 @@ run prints. With one expected tool and every input supplied, `check all` prints 
 | `toolchain` | 3 + one per `--expected-tools` name | `--expected-tools` |
 | `proxy` | 10 | a running guest; starts its own keyless proxy |
 | `model` | 22 | `--model-upstream`, the model key in the vault, and an applied guest configuration |
-| `broker` | 19 | `--app-id`, `--other-repo`, and the App private key in the vault |
+| `broker` | 20 | `--app-id`, `--other-repo`, and the App private key in the vault |
 | `redteam` | 7 | a running guest; one line per attack, `BLOCKED` or `SKIP` |
 
 `model` is 22 rather than 12 because it re-runs the nine allowlist assertions through the

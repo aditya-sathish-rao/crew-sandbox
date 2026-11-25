@@ -381,7 +381,7 @@ const statusScript = `git -C "$1" status --porcelain`
 
 // unpublishedScript names the committed work in the clone that agent/<task> would not
 // carry: the ref HEAD is on when it is not the task branch, and any other local branch
-// holding commits no ref on origin has. $1 is the work area and $2 the task id.
+// holding commits the task branch does not have. $1 is the work area and $2 the task id.
 const unpublishedScript = `set -eu
 work=$1
 branch="agent/$2"
@@ -395,9 +395,9 @@ for ref in $(git -C "$work" for-each-ref --format='%(refname:short)' refs/heads)
   if [ "$ref" = "$branch" ]; then
     continue
   fi
-  count=$(git -C "$work" rev-list --count "refs/heads/$ref" --not --remotes=origin)
+  count=$(git -C "$work" rev-list --count "refs/heads/$ref" --not --remotes=origin "refs/heads/$branch")
   if [ "$count" -gt 0 ]; then
-    printf '%s holds %s commit(s) origin does not have\n' "$ref" "$count"
+    printf '%s holds %s commit(s) %s does not have\n' "$ref" "$count" "$branch"
   fi
 done
 `

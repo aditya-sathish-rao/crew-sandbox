@@ -596,6 +596,20 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 		t.Fatalf("a detached HEAD was reported as %q", report)
 	}
 	gitIn(t, gitBin, work, "switch", "--quiet", "agent/task-1")
+
+	// Once fix is merged into the task branch its commit leaves with it, so nothing is
+	// stranded any more and the run must not refuse to publish.
+	gitIn(t, gitBin, work, "merge", "--ff-only", "--quiet", "fix")
+	if report := bashScript(t, unpublishedScript, work, "task-1"); strings.TrimSpace(report) != "" {
+		t.Fatalf("a side branch merged into agent/task-1 was reported as unpublished: %q", report)
+	}
+	if pending := bashScript(t, pendingScript, work, "task-1"); strings.TrimSpace(pending) != "1" {
+		t.Fatalf("pending count after merging fix = %q, want 1", pending)
+	}
+	bashScript(t, pushScript, work, "task-1")
+	if pushed := strings.TrimSpace(gitIn(t, gitBin, origin, "rev-parse", "refs/heads/agent/task-1")); pushed != strings.TrimSpace(gitIn(t, gitBin, work, "rev-parse", "HEAD")) {
+		t.Fatalf("the merged commit did not reach origin: origin has %s, the clone has %s", pushed, gitIn(t, gitBin, work, "rev-parse", "HEAD"))
+	}
 }
 
 // TestPrepareCloneKeepsTheBranchOnOrigin covers the two ways a reused --task can meet
