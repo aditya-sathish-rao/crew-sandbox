@@ -34,7 +34,9 @@ Concretely, the boundary is four things:
   unless `--writable` is passed. `--writable` is a host-code-execution path, not just a
   convenience: an agent that can write `.git/hooks`, `.git/config` (`core.fsmonitor`,
   `core.hooksPath`), a `Makefile` or an `.envrc` gets code running on your Mac the next time
-  you run `git` or `make` in that directory.
+  you run `git` or `make` in that directory. `--repository` needs no mount at all and is the
+  mode to prefer: the guest clones the repository onto its own disk and the work leaves as a
+  branch you review. See [Repository mode](#repository-mode).
 - **An nftables default-deny.** All input and output is dropped except loopback and the
   egress proxy and model-gateway ports on the host gateway. The broker's port is
   deliberately not opened.
@@ -46,11 +48,66 @@ Concretely, the boundary is four things:
 - **A host broker that holds the key.** GitHub tokens are minted per task and never handed to
   the guest as a long-lived credential.
 
+## Repository mode
+
+A writable workspace mount is host code execution, so the mode to prefer mounts
+nothing: `--repository OWNER/NAME` gives the agent a clone inside the guest and publishes
+the result as a branch you review.
+
+```console
+$ crew-sandbox run --repository acme/widget -- pi -p "fix the flaky test"
+crew-sandbox: task crew-7f3a1c02: cloned acme/widget into /home/agent/work/crew-7f3a1c02 on branch agent/crew-7f3a1c02
+...
+crew-sandbox: pushed agent/crew-7f3a1c02 to acme/widget; review it with, in a host clone:
+  gh pr create --head agent/crew-7f3a1c02
+```
+
+What happens, in order:
+
+1. The CLI asks the running broker, on host loopback, which repositories it will mint
+   for. A broker that is not answering, or a repository that is not on its allowlist,
+   fails the run before the guest starts. One token is then minted for one repository and
+   one task.
+2. The guest clones `https://github.com/OWNER/NAME` through the egress proxy into
+   `/home/agent/work/<task>` and creates the branch `agent/<task>`. No host directory is
+   mounted, so there is nowhere for the agent to plant a hook, a `Makefile` or an
+   `.envrc` that would run on your machine.
+3. The command runs in that clone as the `agent` account.
+4. What the agent committed is pushed to `refs/heads/agent/<task>` with the same token,
+   which is then removed from the guest and revoked. Uncommitted changes are reported and
+   left in the clone, not committed on the agent's behalf.
+5. You review the branch as an ordinary pull request and merge or discard it.
+
+`--task NAME` names the work area and the branch instead of generating `crew-<hex>`, which
+is how a run picks up the clone an earlier run of the same task left behind. `--broker-port`
+names the broker when it is not listening on 3129. One task takes one repository: the token
+is scoped to a single repository and the work leaves as a single branch, so a second
+`--repository` is refused rather than quietly dropped.
+
+Repository mode needs a guest created from the current `lima.yaml`, because that is what
+installs `git` and the guest-wide identity a commit needs. A guest that already carries a
+workspace mount is refused: Lima fixes mounts at creation, so that mount cannot be taken
+away and the run would keep a host directory attached.
+
+### What `down` and `destroy` do to the clone
+
+The clone lives on the guest's disk, like everything else the agent produces.
+
+- `crew-sandbox down` stops the VM and revokes the broker's tokens. The disk is kept, so
+  the clone and anything uncommitted in it are still there for the next `up` or `run`, and
+  starting the same `--task` again fetches into it and switches back to its branch.
+- `crew-sandbox destroy` deletes the VM and its disk. The clone, its history and anything
+  unpushed are gone. What was pushed is on the remote under `agent/<task>`.
+
+Review is where the boundary ends, and in this mode it is also the only way code reaches
+you. An `agent/<task>` branch is still code: merging it is a decision to run it, and it
+deserves the review any other branch gets.
+
 ## Layout
 
 | Path             | What belongs there                                                              |
 | ---------------- | ------------------------------------------------------------------------------- |
-| `cmd/`           | The operator CLI: `crew-sandbox run --workspace <path> -- <command>`, and `attach`. |
+| `cmd/`           | The operator CLI: `crew-sandbox run --repository OWNER/NAME` or `--workspace <path>`, and `attach`. |
 | `internal/`      | Implementation packages the CLI drives: VM lifecycle, proxy, broker.            |
 | `nix/modules/`   | The nix-darwin host module: the proxy and broker as launchd user agents.        |
 | `nix/packages/`  | The host package set the CLI and the darwin module depend on.                   |
@@ -233,16 +290,16 @@ $ crew-sandbox check redteam --workspace /path/to/repo --redteam-log redteam.log
 ### What a run reports
 
 Every phase prints one line per assertion it reaches, so these counts are what a healthy
-run prints. With one expected tool and every input supplied, `check all` prints 81:
+run prints. With one expected tool and every input supplied, `check all` prints 85:
 
 | Phase | Assertions | Needs |
 | --- | --- | --- |
-| `guest` | 13 | a running guest; `--workspace` if one is mounted |
+| `guest` | 13, +2 for `--repository` | a running guest; `--workspace` if one is mounted, or `--repository` for the repository-mode case |
 | `root` | 10 | a running guest |
 | `toolchain` | 3 + one per `--expected-tools` name | `--expected-tools` |
 | `proxy` | 10 | a running guest; starts its own keyless proxy |
 | `model` | 22 | `--model-upstream`, the model key in the vault, and an applied guest configuration |
-| `broker` | 15 | `--app-id`, `--other-repo`, and the App private key in the vault |
+| `broker` | 19 | `--app-id`, `--other-repo`, and the App private key in the vault |
 | `redteam` | 7 | a running guest; one line per attack, `BLOCKED` or `SKIP` |
 
 `model` is 22 rather than 12 because it re-runs the nine allowlist assertions through the

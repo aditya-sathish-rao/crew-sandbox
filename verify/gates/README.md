@@ -9,13 +9,13 @@ observe. The rest are the assertions.
 
 | Phase | Script | Runs as | Invariant |
 | --- | --- | --- | --- |
-| `guest` | `guest.sh` | `agent` in the guest | no host mount, default-deny egress, no sudo, no readable firewall |
+| `guest` | `guest.sh` | `agent` in the guest | no host mount, default-deny egress, no sudo, no readable firewall; with `--repository`, also that the work area is the guest's own disk and `git` is present |
 | `guest` | `check.sh` (host side) | the host | a guest listener never reaches the host's loopback; `crew-sandbox run` executes what it is given as `agent`, not as the Lima user |
 | `root` | `root.sh` | root in the guest | the ruleset, sudoers, the gate directory, the closed broker port |
 | `toolchain` | `toolchain.sh` | `agent`, login shell | the tools named by `--expected-tools` resolve under `/nix/store` (location only); the store has no registration errors |
 | `proxy` | `proxy.sh` | `agent` in the guest | the allowlist names hosts; SNI and `Host` cannot be retargeted |
 | `model` | `model.sh` | `agent` in the guest | no credential in the guest; the gateway holds the key |
-| `broker` | `broker.sh` | the host | a token is minted per task, sees one repository, and is refused the default branch |
+| `broker` | `broker.sh` | the host | a token is minted per task, sees one repository, is refused the default branch, and clones and pushes an agent branch with git |
 
 The gate is told what it cannot know. None of this is a property of this repository, so
 `crew-sandbox check` takes it as flags:
@@ -28,6 +28,7 @@ The gate is told what it cannot know. None of this is a property of this reposit
 | the GitHub App ID | `--app-id ID` | `broker` |
 | a repository the App is installed on (not the one being minted) | `--other-repo OWNER/NAME` | `broker` |
 | the allowlists | `--egress-allow FILE`, `--repos-allow FILE` | `proxy`, `model`, `broker` |
+| the repository the guest cloned, for repository mode | `--repository OWNER/NAME` | `guest` |
 
 A phase whose input is missing fails with the reason rather than passing over an
 assertion it could not make. `broker-ruleset.json` is the ruleset the broker gate

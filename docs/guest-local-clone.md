@@ -1,7 +1,11 @@
 # Guest-local clone instead of a host mount
 
-Status: proposed. No code yet. This is the design for replacing `--writable` with a
-workflow that never mounts a host directory read-write.
+Status: implemented for the branch-push path. `crew-sandbox run --repository OWNER/NAME
+-- COMMAND` mounts nothing, clones the repository inside the guest, and leaves the work
+as `refs/heads/agent/<task>` for the operator to review. The patch route
+(`POST /workspace/<task>/patch`) and anything for repositories the agent cannot push to
+are deliberately not built; see "What this does not cover yet". Retiring `--writable`
+is a separate decision and is not part of this change.
 
 ## The problem it removes
 
@@ -25,15 +29,19 @@ leave through the broker, which already holds a repository-scoped token.
 host                                   guest
 ------------------------------------   ---------------------------------------
 operator                               agent
-  | crew-sandbox run --repo OWNER/NAME    |
-  |   -- sh -c "..."                      |
+  | crew-sandbox run --repository         |
+  |   OWNER/NAME -- sh -c "..."          |
   |-------------------------------------->|
-  |                                       clone OWNER/NAME from the broker's mirror
-  |                                       work, commit
-  |                                       push to refs/heads/agent/<task>
-  |                                         (token scoped to OWNER/NAME)
+  | mint a token for OWNER/NAME          |
+  |   (host loopback, as the operator)   |
+  |-------------------------------------->| token file, 0600, this run only
+  |                                       clone OWNER/NAME over https
+  |                                       through the egress proxy
+  |                                       work, commit on agent/<task>
+  |                                       push refs/heads/agent/<task>
   |<--------------------------------------|
-  operator reviews agent/<task>, merges or discards
+  | revoke the token, remove the file     |
+  | operator reviews agent/<task>, merges or discards
 ```
 
 Three ways to bring work out, in order of preference:
@@ -41,12 +49,13 @@ Three ways to bring work out, in order of preference:
 1. **A branch pushed to the same repository**, `agent/<task>`, created with the
    token the broker already mints. The operator reviews a normal PR. This needs no
    new credential: the broker's tokens are already repository-scoped and already
-   refused the default branch.
+   refused the default branch. This is the one that is built.
 2. **A patch sent to the broker**, `POST /workspace/<task>/patch`, for repositories
    the agent cannot push to. The broker writes it to a host directory the operator
-   names at startup - never a directory the guest chose.
+   names at startup - never a directory the guest chose. Not built.
 3. **Read-only inspection** of an existing working tree, which is what
    `--workspace` without `--writable` already does, and is safe as it stands.
+   Unchanged.
 
 ## Why the broker is the right seam
 
@@ -55,6 +64,11 @@ token to one repository, and already refuses to let a token touch the default
 branch. Pushing a branch is exactly the operation it was built to authorize, and it
 keeps the "the guest holds no long-lived credential" property: the token is minted
 for the push and revoked at teardown.
+
+The mint call is the CLI's, on host loopback, as the operator. The guest never talks
+to the broker and the broker's port stays closed to it, so nothing about repository
+mode weakens the default-deny egress rule or the absence of caller authentication on
+the broker.
 
 The alternative - mounting the host's working tree read-only and letting the agent
 copy it in - keeps the review step but drags the entire host tree through the
@@ -65,45 +79,66 @@ checkout (untracked files, `.env`). Cloning from the broker's token is cleaner.
 
 | File | Change |
 | --- | --- |
-| `cmd/crew-sandbox/main.go` | `--repository OWNER/NAME` alongside `--workspace`. With `--repository`, no host mount is created at all; the guest clones into `/home/agent/work/<task>`. `--workspace --writable` keeps working but prints the host-code-execution warning it now prints. |
-| `internal/lima/lima.go` | No change. Mounts are already optional and exact-matched; this design simply stops using the writable case. |
-| `internal/broker/broker.mjs` | Add `POST /workspace/<task>/patch` for the patch path, which accepts a `git format-patch` stream up to a size cap and writes it under the operator-configured directory. The token path needs no change. |
-| `internal/broker/broker.go` | Pass the patch directory to the child as `CREW_PATCH_DIR`; refuse to start with the patch route enabled and no directory. |
-| `internal/lima/lima.yaml` | The guest needs `git` in the provisioned toolchain. |
-| `verify/gates/` | `guest` gains a case asserting no host path is mounted in repository mode; `broker` gains the patch route's allowlist and size-cap cases. |
-| `README.md`, `SECURITY.md` | Replace the `--writable` warning with the workflow, and state that the review step is where the boundary ends - an agent's branch is still code. |
+| `cmd/crew-sandbox/main.go` | `--repository OWNER/NAME`, `--task NAME` and `--broker-port PORT` alongside `--workspace`; with `--repository` no host mount is created at all and the command runs in `/home/agent/work/<task>`. `--workspace --writable` keeps working, and keeps printing the host-code-execution warning it now prints. `check` takes `--repository` so the guest phase can assert the repository-mode case. |
+| `cmd/crew-sandbox/repository.go` | The mode itself: repository and task validation, the broker preflight and mint, the credential file, clone, push, and revoke. |
+| `internal/broker/client.go` | `Repos`, `Mint` and `Revoke` for the three broker routes a run uses. |
+| `internal/lima/lima.go` | `RunInput`, so the token crosses into the guest on stdin rather than in an argv or a host file. The mount model is unchanged: mounts are already optional and exact-matched, so repository mode simply asks for none, and an instance that still carries one is refused. |
+| `internal/lima/lima.yaml` | `git` and `ca-certificates` in the provisioned toolchain, and a guest-wide commit identity so `git commit` works without per-task git identity work. |
+| `verify/gates/` | `guest` gains a repository-mode case: no host mount, the work area is the guest's own disk, and the guest has `git`. `broker` gains a real clone and push of an agent branch with the minted token, checked against the ref the clone produced. |
+| `README.md`, `SECURITY.md` | The repository-mode workflow and what `down` versus `destroy` does to the clone; the statement that review is where the boundary ends and that an agent's branch is still code. |
 
 ## What the operator experiences
 
 ```console
-$ crew-sandbox run --repo acme/widget -- claude -p "fix the flaky test"
+$ crew-sandbox run --repository acme/widget -- pi -p "fix the flaky test"
+crew-sandbox: task crew-7f3a1c02: cloned acme/widget into /home/agent/work/crew-7f3a1c02 on branch agent/crew-7f3a1c02
 ...
-crew-sandbox: pushed agent/crew-7f3a to acme/widget; review it with:
-  gh pr create --head agent/crew-7f3a
+crew-sandbox: pushed agent/crew-7f3a1c02 to acme/widget; review it with, in a host clone:
+  gh pr create --head agent/crew-7f3a1c02
 ```
 
-The task id is already validated (`[A-Za-z0-9._-]{1,128}`), so it can be used
-directly as a ref component.
+The task id is validated (`[A-Za-z0-9._-]{1,128}`, no `..`, not ending in a dot), so
+it can be used directly as a ref component and a directory name.
 
-## Open questions
+`--task NAME` reuses the work area an earlier run of the same task left behind: the
+prepare step fetches into the existing clone and switches back to `agent/<task>`.
+Pushing force-replaces that one ref, because a re-run of a task should replace its
+own branch rather than fail on a non-fast-forward; the token still cannot touch the
+default branch.
 
-- **Where does the clone come from?** Cloning over https through the egress proxy
-  needs `github.com` on the allowlist, which it already is for the guest's tools.
-  Alternatively the broker can serve a bundle from a host-side cache, which is
-  faster and works offline, at the cost of another endpoint.
-- **What happens to the clone at teardown?** `destroy` already discards the disk.
-  `down` keeps it, so a stopped guest keeps uncommitted work - probably right, but
-  it should be stated rather than discovered.
-- **Multi-repository tasks.** Today a token is scoped to one repository. A task
-  touching two repositories would need two tokens and two branches, or a decision
-  to refuse it. Refusing is simpler and should be the default.
-- **Does this replace `--writable`?** Proposed: yes, deprecate it in one release
-  with the warning it now prints, then remove it. Keeping both forever means the
-  dangerous path stays one flag away.
+## Resolved decisions
+
+- **Where does the clone come from?** `https://github.com/OWNER/NAME` through the
+  egress proxy, which already allows `github.com`. No bundle or mirror endpoint was
+  added to the broker.
+- **What happens to the clone at teardown?** `destroy` discards the disk, so the
+  clone and anything unpushed go with it. `down` keeps it, so a stopped guest keeps
+  uncommitted work; the next run of the same `--task` picks it up. This is stated in
+  the README rather than left to be discovered.
+- **Multi-repository tasks?** Refused, naming the refusal: one token, one repository,
+  one branch. A second `--repository` (or a comma-separated list) fails at the CLI
+  boundary, before the broker is asked for anything.
+- **Does this replace `--writable`?** Not here. `--writable` keeps its current
+  behaviour and warning; retiring it is a separate decision.
+- **Who commits?** The agent, in the clone. The tool pushes what was committed and
+  reports uncommitted changes instead of committing them under a message nobody
+  wrote.
+
+## What this does not cover yet
+
+- **The patch route.** Repositories the agent cannot push to have no exit in this
+  implementation. Adding `POST /workspace/<task>/patch` needs the operator-configured
+  host directory and its own size-cap and allowlist cases, and was left out
+  deliberately rather than half-built.
+- **Retiring `--writable`.** The dangerous path is still one flag away. That is a
+  separate decision.
+- **Per-task git identity and broker caller authentication.** The guest gets a static
+  identity so commits work; attributing a branch to a task, and authenticating the
+  broker's callers, are later phases.
 
 ## What this does not fix
 
 An agent can still push a branch containing whatever it likes, and a human still
 has to review it. That is the point - the review is the boundary, and the design
 makes the review the only way code reaches the host rather than one option among
-several.
+several. An agent's branch is still code: merging it is a decision to run it.

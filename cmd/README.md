@@ -2,7 +2,9 @@
 
 The operator CLI. One binary, host-side only.
 
-Contract: `crew-sandbox run --workspace <dir> -- <command>`.
+Contract: `crew-sandbox run --repository OWNER/NAME -- <command>`, which mounts nothing
+and brings the work out as a branch; or `crew-sandbox run --workspace <dir> -- <command>`
+for a host directory, read-only unless `--writable` is passed.
 
 `crew-sandbox attach` is the interactive counterpart: it allocates a pty and lands in a
 login shell as `agent`. `run` cannot do this, because it forces `--tty=false` so its

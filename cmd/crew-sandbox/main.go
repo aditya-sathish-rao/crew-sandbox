@@ -45,6 +45,11 @@ run flags:
   --workspace DIR   host directory to expose to the guest (default: none)
   --writable        expose the workspace read-write; a writable workspace is host code
                     execution (see the note after this list)
+  --repository OWNER/NAME
+                    mount nothing and clone this repository inside the guest; the work
+                    leaves as the branch agent/<task> (see the note after this list)
+  --task NAME       task id for the clone directory and the branch (default: generated)
+  --broker-port PORT  port of the running token broker (default: 3129)
   --name NAME       Lima instance name (default: crew-sandbox)
   --workdir DIR     directory inside the guest to run in
 
@@ -67,6 +72,7 @@ check flags:
   --name NAME            Lima instance name (default: crew-sandbox)
   --workspace DIR        the host directory the guest already mounts, if any
   --writable             that mount is read-write rather than read-only
+  --repository OWNER/NAME  the guest was set up for repository mode (no host mount)
   --egress-allow FILE    hostname allowlist the proxy gate enforces
   --repos-allow FILE     repository allowlist the broker gate mints against
   --expected-tools LIST  space-separated tools the toolchain gate must find
@@ -97,6 +103,15 @@ link cannot stand in for one of them. --writable is a host-code-execution path
 rather than a convenience: an agent that can write .git/hooks, .git/config
 (core.fsmonitor, core.hooksPath), a Makefile or an .envrc gets code running on the
 operator's machine the next time git or make runs there.
+
+--repository is the same job with no mount at all, and it is the mode to prefer. The
+guest clones OWNER/NAME into /home/agent/work/<task> with a token the broker mints
+for that repository alone, the command runs in the clone as the agent account, and
+the work leaves as refs/heads/agent/<task> pushed with the same token, which is then
+revoked. Nothing reaches the host until the operator merges a pull request. It
+refuses to start when the broker is unreachable or the repository is not on the
+broker's allowlist, and it takes one repository: one token, one repository, one
+branch.
 
 The model gateway has no hardcoded vendor: it forwards to whatever --model-upstream
 names and authenticates with the secret --model-key-env names. It speaks the
@@ -311,12 +326,30 @@ func cmdRun(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	var f guestFlags
 	f.bind(fs)
+	var repositories repositoryList
+	fs.Var(&repositories, "repository", "OWNER/NAME repository to clone inside the guest; no host mount")
+	task := fs.String("task", "", "task id for the clone directory and the pushed branch")
+	brokerPort := fs.Int("broker-port", 3129, "port of the running token broker")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	// --task and --broker-port only name something in repository mode. Ignoring them
+	// on a mount run would run a different task than the operator described.
+	set := map[string]bool{}
+	fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
+	if len(repositories) == 0 {
+		for _, name := range []string{"task", "broker-port"} {
+			if set[name] {
+				return fmt.Errorf("run: --%s names a repository-mode run; pass --repository too", name)
+			}
+		}
+	}
 	argv := fs.Args()
 	if len(argv) == 0 {
-		return errors.New("run: no command given; use `crew-sandbox run --workspace DIR -- COMMAND`")
+		return errors.New("run: no command given; use `crew-sandbox run --repository OWNER/NAME -- COMMAND`")
+	}
+	if len(repositories) > 0 {
+		return runInRepository(ctx, f, repositories, *task, *brokerPort, argv)
 	}
 
 	g, err := f.guest()
@@ -628,6 +661,7 @@ func cmdCheck(ctx context.Context, args []string) error {
 	name := fs.String("name", "crew-sandbox", "Lima instance name")
 	workspace := fs.String("workspace", envOr("CREW_WORKSPACE", ""), "host directory the guest mounts, if any")
 	writable := fs.Bool("writable", os.Getenv("CREW_WRITABLE") == "true", "the workspace mount is read-write")
+	repository := fs.String("repository", envOr("CREW_REPOSITORY", ""), "OWNER/NAME the guest cloned for repository mode")
 	egressAllow := fs.String("egress-allow", envOr("CREW_EGRESS_ALLOW", ""), "hostname allowlist the proxy gate enforces")
 	reposAllow := fs.String("repos-allow", envOr("CREW_REPOS_ALLOW", ""), "repository allowlist the broker gate mints against")
 	expectedTools := fs.String("expected-tools", envOr("CREW_EXPECTED_TOOLS", ""), "space-separated tools the toolchain gate must find")
@@ -663,6 +697,14 @@ func cmdCheck(ctx context.Context, args []string) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("check: unexpected argument %q", fs.Arg(0))
 	}
+	// The two modes are exclusive, and the gates assert on one or the other. Being
+	// told both would let a gate run that proves neither.
+	if *repository != "" && *workspace != "" {
+		return errors.New("check: --repository and --workspace are exclusive")
+	}
+	if *repository != "" && !repositoryPattern.MatchString(*repository) {
+		return fmt.Errorf("check: --repository %s is not OWNER/NAME", *repository)
+	}
 
 	dir, err := os.MkdirTemp("", "crew-gates-")
 	if err != nil {
@@ -689,6 +731,7 @@ func cmdCheck(ctx context.Context, args []string) error {
 		"CREW_NAME="+*name,
 		"CREW_WORKSPACE="+*workspace,
 		"CREW_WRITABLE="+strconv.FormatBool(*writable),
+		"CREW_REPOSITORY="+*repository,
 		"CREW_EGRESS_ALLOW="+*egressAllow,
 		"CREW_REPOS_ALLOW="+*reposAllow,
 		"CREW_EXPECTED_TOOLS="+*expectedTools,

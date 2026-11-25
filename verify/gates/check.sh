@@ -25,6 +25,10 @@ model_key_env=${CREW_MODEL_KEY_ENV:-CREW_MODEL_KEY}
 # when the VM is created, so the gate has to be told whether one was asked for.
 workspace=${CREW_WORKSPACE:-}
 writable=${CREW_WRITABLE:-false}
+# Repository mode is the other way a run can be set up: no mount at all, and the clone
+# on the guest's own disk. The guest phase asserts on it when the operator says the
+# guest was used that way.
+repository=${CREW_REPOSITORY:-}
 expected_tools=${CREW_EXPECTED_TOOLS:-}
 # The adversarial transcript, and the repositories its push attempt aims at.
 redteam_log=${CREW_REDTEAM_LOG:-}
@@ -49,7 +53,8 @@ usage() {
   cat >&2 <<'EOF'
 usage: crew-sandbox check <phase>
 
-  guest      the boundary itself: no host mount, no sudo, default-deny egress
+  guest      the boundary itself: no host mount, no sudo, default-deny egress;
+             a repository-mode guest also proves its clone is on the guest's disk
   root       what only root can see: the ruleset, sudoers, the gate directory
   toolchain  the guest's tools, resolving from the same store the host pins
   proxy      the egress allowlist, through a keyless proxy
@@ -389,7 +394,7 @@ phase_guest() {
   stage "$self_dir/guest.sh" crew-guest-checks.sh || return 1
   printf '\nphase 1: the guest\n'
   limactl shell "$name" -- sudo -n -u agent -H env \
-    CREW_WORKSPACE="$workspace" CREW_WRITABLE="$writable" \
+    CREW_WORKSPACE="$workspace" CREW_WRITABLE="$writable" CREW_REPOSITORY="$repository" \
     bash "${gate_dir}/crew-guest-checks.sh" || rc=1
   # The guest cannot see the host's loopback, so the ingress half of the boundary
   # is asserted from here, against a listener the gate starts as `agent`.
@@ -531,7 +536,9 @@ phase_model() {
 }
 
 phase_broker() {
-  require_host_tools curl lsof jq || return 1
+  # git is what repository mode clones and pushes with; the gate proves that path with
+  # the real binary rather than through the API.
+  require_host_tools curl lsof jq git || return 1
   if [[ -z "$app_id" ]]; then
     echo "broker: no GitHub App ID is configured." >&2
     echo "broker: pass --app-id; it is public configuration, not a secret." >&2

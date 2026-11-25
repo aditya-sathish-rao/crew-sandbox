@@ -1,0 +1,376 @@
+package main
+
+// Repository mode: the run that mounts nothing.
+//
+// `--workspace DIR --writable` mounts a host directory read-write, and that is host
+// code execution: .git/hooks, .git/config with core.hooksPath or core.fsmonitor, a
+// Makefile, an .envrc or a package.json script all run on the operator's machine the
+// next time they run git, make, direnv or npm in that directory. Nothing inside the
+// guest can prevent it, because the code runs outside the boundary.
+//
+// Repository mode removes the mount instead of guarding it. The guest clones the
+// repository onto its own disk, the agent works and commits there, and the branch
+// leaves as refs/heads/agent/<task> through a push made with a token the broker mints
+// for exactly that repository and this tool revokes at teardown. The operator reviews
+// an ordinary pull request, so review is the way code reaches the host rather than
+// one option among several.
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aditya-sathish-rao/crew-sandbox/internal/broker"
+	"github.com/aditya-sathish-rao/crew-sandbox/internal/lima"
+)
+
+// repositoryPattern is OWNER/NAME as the clone URL and the broker allowlist spell
+// it. It is narrow on purpose: the value reaches a URL and a guest command, so a
+// character that means something to either has no business in it.
+var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$`)
+
+// taskPattern is the alphabet a task id may use. The id becomes a directory name and
+// a ref component, so it starts alphanumeric: "." and ".." would otherwise name the
+// directory above the work area.
+var taskPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// validTask is the task-id rule at the CLI boundary. It is the broker's
+// [A-Za-z0-9._-]{1,128} narrowed to what a path component and a git ref allow.
+func validTask(task string) bool {
+	return taskPattern.MatchString(task) &&
+		!strings.Contains(task, "..") &&
+		!strings.HasSuffix(task, ".")
+}
+
+// repositoryList is the --repository flag. It refuses a second repository rather
+// than taking the last one: one token is scoped to one repository and the branch
+// leaves as one ref, so a task naming two repositories has nowhere to put the
+// second, and refusing is the whole decision rather than a deferred surprise at the
+// push.
+type repositoryList []string
+
+func (l *repositoryList) String() string { return strings.Join(*l, ",") }
+
+func (l *repositoryList) Set(value string) error {
+	named := strings.FieldsFunc(value, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n'
+	})
+	if len(named) == 0 {
+		return errors.New("want OWNER/NAME")
+	}
+	for _, repo := range named {
+		if !repositoryPattern.MatchString(repo) {
+			return fmt.Errorf("%s is not OWNER/NAME", repo)
+		}
+		if slices.Contains(*l, repo) {
+			continue
+		}
+		if len(*l) == 1 {
+			return fmt.Errorf(
+				"one task takes one repository, got %s and %s: one token, one repository, one branch",
+				(*l)[0], repo,
+			)
+		}
+		*l = append(*l, repo)
+	}
+	return nil
+}
+
+// newTask names a run the operator did not name. The id is short and random because
+// it is also the ref component and the directory, and because two concurrent tasks
+// must not collide.
+func newTask() (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("run: no task id and no randomness to make one: %w", err)
+	}
+	return "crew-" + hex.EncodeToString(b[:]), nil
+}
+
+// runInRepository is `run --repository OWNER/NAME`. The command runs in the guest's
+// clone, as the agent account, with no host directory mounted.
+func runInRepository(
+	ctx context.Context,
+	f guestFlags,
+	repositories repositoryList,
+	task string,
+	brokerPort int,
+	command []string,
+) (err error) {
+	// Each of these would otherwise be a quiet lie: a mount the operator believes is
+	// gone, a writable mount that was never applied, or a command run somewhere other
+	// than the clone they asked for.
+	if f.workspace != "" {
+		return errors.New("run: --repository and --workspace are exclusive; --repository replaces the host mount with a clone inside the guest")
+	}
+	if f.writable {
+		return errors.New("run: --writable makes --workspace writable; repository mode mounts nothing, so there is nothing to make writable")
+	}
+	if f.workdir != "" {
+		return errors.New("run: --workdir is not used with --repository; the command runs in the guest's clone")
+	}
+	if task == "" {
+		if task, err = newTask(); err != nil {
+			return err
+		}
+	}
+	if !validTask(task) {
+		return fmt.Errorf("run: --task %q must start with a letter or digit and use only A-Z, a-z, 0-9, '.', '_' and '-', with no '..'", task)
+	}
+	repo := repositories[0]
+	brokerURL := fmt.Sprintf("http://127.0.0.1:%d", brokerPort)
+
+	// Preflight before the guest starts: a run that cannot publish leaves the operator
+	// with nothing to review, so a broker that is down or a repository it will not
+	// mint for fails here rather than after the agent has done the work.
+	if err := requireRepository(ctx, brokerURL, repo); err != nil {
+		return err
+	}
+	minted, err := broker.Mint(ctx, brokerURL, task, repo)
+	if err != nil {
+		return fmt.Errorf("run: the broker would not mint a token for %s: %w", repo, err)
+	}
+
+	g, err := f.guest()
+	if err != nil {
+		return err
+	}
+	started := false
+	// The token is the guest's for the length of this run only, so taking it back is
+	// not a best-effort cleanup: it runs on every path out, including a Ctrl-C in the
+	// middle of the command. The guest gives its copy up first; the revoke is what
+	// makes the token unusable, and it runs even when the guest will not cooperate.
+	defer func() {
+		if started {
+			if _, forgetErr := g.Run([]string{"bash", "-c", forgetScript}, ""); forgetErr != nil {
+				fmt.Fprintf(os.Stderr, "crew-sandbox: the guest may still hold the token file: %v\n", forgetErr)
+			}
+		}
+		revokeCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		if revokeErr := broker.Revoke(revokeCtx, brokerURL, task); revokeErr != nil {
+			err = errors.Join(err, fmt.Errorf("run: the broker did not revoke the token for %s: %w", task, revokeErr))
+		}
+	}()
+
+	if err := g.Start(); err != nil {
+		return err
+	}
+	started = true
+	if err := installCredential(g, minted.Token); err != nil {
+		return err
+	}
+	work, err := prepareClone(g, repo, task)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("crew-sandbox: task %s: cloned %s into %s on branch agent/%s\n", task, repo, work, task)
+
+	runErr := g.RunIO(ctx, command, work, os.Stdin, os.Stdout, os.Stderr)
+	// The branch leaves even when the command failed: partial work is exactly what a
+	// reviewer discards, and holding it back would hide it. The command's own exit
+	// status still decides the run's.
+	pushErr := publishBranch(g, repo, task, work)
+	var exit exitError
+	switch {
+	case errors.As(runErr, &exit):
+		if pushErr != nil {
+			fmt.Fprintf(os.Stderr, "crew-sandbox: %v\n", pushErr)
+		}
+		return exit
+	case runErr != nil:
+		return errors.Join(runErr, pushErr)
+	default:
+		return pushErr
+	}
+}
+
+// requireRepository refuses a run whose broker is unreachable or whose repository it
+// will not mint for. The broker's health route names the allowlist it is enforcing,
+// which is the policy the operator actually started rather than one this tool reads
+// from disk.
+func requireRepository(ctx context.Context, brokerURL, repo string) error {
+	repos, err := broker.Repos(ctx, brokerURL)
+	if err != nil {
+		return fmt.Errorf(
+			"run: the token broker at %s is not answering: %w; start it with `crew-sandbox broker` and pass --broker-port if it listens elsewhere",
+			brokerURL, err,
+		)
+	}
+	for _, allowed := range repos {
+		if allowed == repo {
+			return nil
+		}
+	}
+	return fmt.Errorf(
+		"run: %s is not on the broker's repository allowlist [%s]; the broker will not mint a token for it",
+		repo, strings.Join(repos, ", "),
+	)
+}
+
+// installCredential puts the task's token, and the helper that answers git from it,
+// in the guest. Only the agent account can read either.
+//
+// The token arrives on stdin rather than in argv or a host file, and the helper is a
+// separate file rather than an inline `-c` value, so the token never lands in the
+// clone's .git/config, in `ps`, or on the operator's disk.
+func installCredential(g lima.Guest, token string) error {
+	for _, file := range []struct{ name, content, mode string }{
+		{"credential.sh", credentialHelper, "0700"},
+		{"token", token, "0600"},
+	} {
+		argv := []string{"bash", "-c", installScript, "crew-sandbox", file.name, file.mode}
+		if _, err := g.RunInput(argv, "", file.content); err != nil {
+			return fmt.Errorf("run: the guest would not take the credential file: %w", err)
+		}
+	}
+	return nil
+}
+
+// prepareClone makes the guest's work area a clone of the repository on the task's
+// branch and returns its path. Re-running a task fetches into the clone that is
+// already there and switches back to its branch, so earlier work is not thrown away.
+func prepareClone(g lima.Guest, repo, task string) (string, error) {
+	out, err := guestShell(g, true, prepareScript, repo, task)
+	if err != nil {
+		return "", fmt.Errorf("run: the guest could not clone %s: %w", repo, err)
+	}
+	// The path comes back on a marked line rather than as the whole of stdout: the
+	// scripts run in a login shell, and anything a profile prints to stdout would
+	// otherwise become the directory the command runs in.
+	const marker = "crew-work-path="
+	work := ""
+	for _, line := range strings.Split(out, "\n") {
+		if path, ok := strings.CutPrefix(strings.TrimSpace(line), marker); ok {
+			work = path
+		}
+	}
+	if work == "" {
+		return "", fmt.Errorf("run: the guest did not report the clone's path in %q", strings.TrimSpace(out))
+	}
+	return work, nil
+}
+
+// publishBranch pushes the task branch and tells the operator what to review.
+func publishBranch(g lima.Guest, repo, task, work string) error {
+	dirty, err := guestShell(g, false, statusScript, work)
+	if err != nil {
+		return fmt.Errorf("run: the guest could not inspect %s: %w", work, err)
+	}
+	if strings.TrimSpace(dirty) != "" {
+		// Committing is the agent's job, not this tool's: an automatic commit would put
+		// whatever a failed build left behind into the branch under a message nobody
+		// wrote. Saying so is what keeps the operator from believing the branch holds
+		// everything that was in the clone.
+		fmt.Fprintf(os.Stderr,
+			"crew-sandbox: %s has uncommitted changes; they are not in agent/%s (commit inside the guest to publish them)\n",
+			work, task,
+		)
+	}
+
+	out, err := guestShell(g, false, pendingScript, work, task)
+	if err != nil {
+		return fmt.Errorf("run: the guest could not read the branch to push: %w", err)
+	}
+	pending, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		return fmt.Errorf("run: the guest's commit count for agent/%s is not a number (%q)", task, strings.TrimSpace(out))
+	}
+	if pending == 0 {
+		fmt.Printf("crew-sandbox: agent/%s holds nothing %s does not already have; nothing to push\n", task, repo)
+		return nil
+	}
+	if _, err := guestShell(g, true, pushScript, work, task); err != nil {
+		return fmt.Errorf("run: the guest could not push agent/%s to %s: %w", task, repo, err)
+	}
+	fmt.Printf("crew-sandbox: pushed agent/%s to %s; review it with, in a host clone:\n  gh pr create --head agent/%s\n", task, repo, task)
+	return nil
+}
+
+// guestShell runs one of this file's scripts in the guest as the agent account, with
+// args bound to $1 and up. The scripts are constants and their arguments are
+// validated, so nothing is ever assembled by interpolation.
+//
+// login is for the steps that use the network. The guest's firewall opens the egress
+// proxy port and nothing else, and the proxy is exported to login shells only, so a
+// clone or a push outside one goes to a closed port.
+func guestShell(g lima.Guest, login bool, script string, args ...string) (string, error) {
+	flag := "-c"
+	if login {
+		flag = "-lc"
+	}
+	argv := append([]string{"bash", flag, script, "crew-sandbox"}, args...)
+	return g.Run(argv, "")
+}
+
+// credentialHelper answers git's credential protocol from the task token file and
+// nothing else: no keychain, no host credential, no helper earlier in git's chain.
+const credentialHelper = `#!/bin/sh
+case "${1:-}" in
+  get)
+    [ -r "$HOME/.crew/token" ] || exit 0
+    printf 'username=x-access-token\npassword=%s\n' "$(cat "$HOME/.crew/token")"
+    ;;
+esac
+`
+
+// installScript writes one credential file. $1 is the file name inside the guest's
+// credential directory, $2 its mode, and the content arrives on stdin.
+const installScript = `set -eu
+dir="$HOME/.crew"
+umask 077
+mkdir -p "$dir"
+chmod 0700 "$dir"
+cat >"$dir/$1"
+chmod "$2" "$dir/$1"
+`
+
+// prepareScript makes the work area a clone on the task's branch. $1 is OWNER/NAME
+// and $2 the task id.
+const prepareScript = `set -eu
+repo=$1
+task=$2
+work="$HOME/work/$task"
+helper="$HOME/.crew/credential.sh"
+branch="agent/$task"
+mkdir -p "$HOME/work"
+if [ -d "$work/.git" ]; then
+  git -C "$work" -c credential.helper="$helper" fetch --quiet origin
+else
+  git -c credential.helper="$helper" clone --quiet "https://github.com/$repo.git" "$work"
+fi
+if git -C "$work" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
+  git -C "$work" switch --quiet "$branch"
+else
+  git -C "$work" switch --quiet --create "$branch"
+fi
+printf 'crew-work-path=%s\n' "$work"
+`
+
+// statusScript lists what the clone holds that no commit does. $1 is the work area.
+const statusScript = `git -C "$1" status --porcelain`
+
+// pendingScript counts the commits the task branch has that no ref on origin has.
+// $1 is the work area and $2 the task id.
+const pendingScript = `git -C "$1" rev-list --count "refs/heads/agent/$2" --not --remotes=origin`
+
+// pushScript publishes the task branch. The force is confined to a ref only this
+// task writes, and the token cannot touch the default branch: a re-run replaces its
+// own branch instead of failing on a non-fast-forward. $1 is the work area and $2
+// the task id.
+const pushScript = `set -eu
+git -C "$1" -c credential.helper="$HOME/.crew/credential.sh" \
+  push --quiet --force origin "refs/heads/agent/$2:refs/heads/agent/$2"
+`
+
+// forgetScript takes the guest's copy of the token, and the helper that reads it,
+// back out. The clone is left where it is.
+const forgetScript = `rm -rf "$HOME/.crew"`

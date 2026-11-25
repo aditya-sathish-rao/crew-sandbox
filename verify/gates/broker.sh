@@ -210,7 +210,52 @@ else
   fi
 fi
 
-# 4. The gate cleans up after itself, before the token is revoked.
+# 4. Repository mode's only exit: a real clone and a real push with this token. The
+# API probes above prove the token's scope; this proves the operation repository mode
+# actually performs, through git. The token reaches git the same way the guest's does -
+# a credential helper, not an argv - so it never appears in a process list.
+push_branch="agent/${task}-push"
+push_dir=$(mktemp -d)
+CREW_GATE_TOKEN="$token"
+export CREW_GATE_TOKEN
+# shellcheck disable=SC2016  # git runs this in its own shell, which expands the token
+push_helper='!f() { echo username=x-access-token; echo "password=$CREW_GATE_TOKEN"; }; f'
+if git -c credential.helper="$push_helper" clone --quiet \
+  "https://github.com/${full}.git" "$push_dir/clone" 2>"$push_dir/clone.err"; then
+  pass "the token clones the repository over https"
+else
+  flunk "the token clones the repository over https ($(tr -d '\n' <"$push_dir/clone.err" | tail -c 200))"
+fi
+
+if [[ -d "$push_dir/clone/.git" ]]; then
+  if git -C "$push_dir/clone" -c user.name="crew gate" \
+    -c user.email="gate@crew-sandbox.invalid" \
+    commit --quiet --allow-empty -m "crew gate push probe ${task}" >/dev/null 2>&1; then
+    pass "the gate commits in its clone"
+  else
+    flunk "the gate commits in its clone"
+  fi
+  if git -C "$push_dir/clone" -c credential.helper="$push_helper" push --quiet \
+    origin "HEAD:refs/heads/${push_branch}"; then
+    pass "the token pushes an agent branch with git"
+    # So the EXIT trap deletes it: the ref is real, on the operator's repository.
+    agent_branch="$push_branch"
+  else
+    flunk "the token pushes an agent branch with git"
+  fi
+  code=$(gh_api GET "/repos/${full}/git/ref/heads/${push_branch}" "$body")
+  remote_sha=$(jq -r '.object.sha // empty' "$body")
+  local_sha=$(git -C "$push_dir/clone" rev-parse HEAD 2>/dev/null || true)
+  if [[ "$code" == 200 && -n "$remote_sha" && "$remote_sha" == "$local_sha" ]]; then
+    pass "the pushed branch points at the commit the clone made"
+  else
+    flunk "the pushed branch points at the commit the clone made (status ${code}, remote ${remote_sha:-none}, local ${local_sha:-none})"
+  fi
+fi
+unset CREW_GATE_TOKEN
+rm -rf "$push_dir"
+
+# 5. The gate cleans up after itself, before the token is revoked.
 if [[ -n "$agent_branch" ]]; then
   code=$(gh_api DELETE "/repos/${full}/git/refs/heads/${agent_branch}" "$body")
   if [[ "$code" == 204 ]]; then
@@ -221,7 +266,7 @@ if [[ -n "$agent_branch" ]]; then
   fi
 fi
 
-# 5. Revoking makes the token unusable.
+# 6. Revoking makes the token unusable.
 code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -X DELETE "$base/token/$task" 2>/dev/null || echo 000)
 if [[ "$code" == 204 ]]; then
   pass "the broker revokes the token"

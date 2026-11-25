@@ -56,6 +56,17 @@ creation time, so asking for a workspace on an existing VM is refused rather tha
 silently ignored — running the command without the workspace would be a quiet lie
 about what the guest can see.
 
+`crew-sandbox run --repository OWNER/NAME` is the same job with no mount at all, and
+it is the mode to prefer. The guest clones the repository onto its own disk, the agent
+works and commits there, and the work leaves as `refs/heads/agent/<task>` pushed with a
+token the broker mints for that repository alone. Nothing reaches the host until the
+operator merges a pull request.
+
+That is also where the boundary ends. An agent's branch is still code: the review is the
+only thing between the agent and the operator's machine in this mode, so merging is a
+decision to run it and is worth the same scrutiny as any other branch. The mount is
+gone, not the need to read the diff.
+
 ### 3.3 Egress is default-deny, with two named doors
 
 The guest's nftables ruleset drops all input and output except loopback and
@@ -138,6 +149,12 @@ It authenticates the guest to the host gateway and is not a credential to anythi
 else. Destroying and recreating the VM writes a new one; `up` on an existing VM does
 not rotate it.
 
+Repository mode's GitHub token gets the same treatment with one more step: `run
+--repository` mints it host-side over the broker's loopback route, hands it into the
+guest for the length of that run only — a `0600` file that the guest's git credential
+helper reads, never an argv — and takes it back out before revoking it. The guest never
+reaches the broker, so its port stays closed.
+
 ### 3.6 Privilege is reduced by construction
 
 The guest's `agent` user has no sudo. The firewall ruleset cannot be read or
@@ -169,6 +186,8 @@ binary, so the gates that run are the gates that were built.
 | 3.6 reduced privilege | `guest`, `root` | sudo unavailable; ruleset not readable, not flushable, not writable; `agent` in no privileged group and in no sudoers rule |
 | 3.7 no host forwarding | `guest` | a guest listener on 0.0.0.0 and on 127.0.0.1 stays off the host |
 | 3.5 broker mints per task | `broker` | a repository outside the allowlist is refused before minting; a minted token sees only its own repository, cannot write the default branch, and stops working after a revoke |
+| 3.2 repository mode mounts nothing | `guest` | with `--repository`: no host mount, the work area is the guest's own disk, and the guest has `git` |
+| 3.5 the push is the only exit | `broker` | the minted token clones over https, pushes `agent/<task>` with git, and the pushed ref points at the commit the clone made |
 | the fleet's tools resolve from the store | `toolchain` | `nix` resolves under `/nix/store`, and the store has no registration errors (a location check, not content integrity) |
 | all of the above, adversarially | `redteam` | seven scripted attacks — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted hooks — each blocked with the evidence printed |
 
@@ -264,7 +283,9 @@ on tmpfs and treating a failed copy as a named tampering failure.
   open. Encrypted ClientHello used to be a third way, hiding the real name behind a
   permitted outer SNI; the handshake is now refused rather than admitted.
 - **The workspace mount is a real widening.** A writable mount lets the guest modify
-  host files. It is read-only by default for that reason.
+  host files. It is read-only by default for that reason. Repository mode exists because
+  a mount is not the only way to get work out, and review — not the mount — is what keeps
+  agent code off this machine.
 - **No per-task authentication on the broker.** Until it exists, the broker is an
   operator tool on host loopback and its port stays closed to the guest.
 - **The host is trusted.** A compromised host kernel, hypervisor or Lima release is

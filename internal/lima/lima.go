@@ -369,6 +369,20 @@ func (g Guest) Run(argv []string, workdir string) (string, error) {
 	return g.run(g.shellArgs(asAgent(argv), workdir)...)
 }
 
+// RunInput runs argv in the guest as the unprivileged `agent` account with input
+// as its standard input, and returns its stdout.
+//
+// It exists for the one value that has to cross the boundary without being a
+// command argument and without landing on a host file: a task's token, whose guest
+// copy is written by a command whose stdin is this string. Passing it through
+// stdin keeps it out of every argv on both sides, where ps would show it.
+func (g Guest) RunInput(argv []string, workdir, input string) (string, error) {
+	if len(argv) == 0 {
+		return "", errors.New("no command given")
+	}
+	return g.runWith(g.shellArgs(asAgent(argv), workdir), input)
+}
+
 // RunIO runs argv in the guest as the unprivileged `agent` account, with the
 // caller's streams wired straight through. Output is forwarded as it is produced
 // rather than buffered until the command exits, stdin reaches the guest command, and
@@ -550,7 +564,16 @@ func (g Guest) Attach(ctx context.Context, argv []string, workdir string, stdin 
 // run invokes limactl and returns stdout. stderr is folded into the error so a
 // failure carries Lima's own explanation.
 func (g Guest) run(args ...string) (string, error) {
+	return g.runWith(args, "")
+}
+
+// runWith is run with an optional stdin. Both output paths share it so a failure
+// reads the same whether or not the command was fed something.
+func (g Guest) runWith(args []string, stdin string) (string, error) {
 	cmd := exec.Command(g.binary(), args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

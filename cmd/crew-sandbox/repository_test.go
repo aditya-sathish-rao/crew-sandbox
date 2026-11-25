@@ -1,0 +1,619 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/aditya-sathish-rao/crew-sandbox/internal/lima"
+)
+
+// testToken is what the fake broker mints. It is a distinctive string so a test can
+// look for it anywhere it must not appear.
+const testToken = "ghs_repository_mode_test_token"
+
+// brokerRequest is one request the fake broker saw, in the order it arrived.
+type brokerRequest struct {
+	Method string
+	Path   string
+	Body   string
+}
+
+// fakeBroker answers the three routes a repository-mode run uses and records
+// everything it was asked, so the test can assert on the conversation rather than on
+// the run's own report of it.
+type fakeBroker struct {
+	server *httptest.Server
+	repos  []string
+	// mintStatus, when set, makes POST /token fail with that status and a message, so
+	// a refusal can be tested without a real GitHub App.
+	mintStatus  int
+	mintMessage string
+
+	mu       sync.Mutex
+	requests []brokerRequest
+}
+
+func newFakeBroker(t *testing.T, repos ...string) *fakeBroker {
+	t.Helper()
+	b := &fakeBroker{repos: repos}
+	b.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		b.mu.Lock()
+		b.requests = append(b.requests, brokerRequest{Method: r.Method, Path: r.URL.Path, Body: string(body)})
+		b.mu.Unlock()
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "issued": 0, "repos": b.repos})
+		case r.Method == http.MethodPost && r.URL.Path == "/token":
+			if b.mintStatus != 0 {
+				w.WriteHeader(b.mintStatus)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": b.mintMessage})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"token":      testToken,
+				"expires_at": "2026-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/token/"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(b.server.Close)
+	return b
+}
+
+func (b *fakeBroker) port(t *testing.T) string {
+	t.Helper()
+	parsed, err := url.Parse(b.server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed.Port()
+}
+
+func (b *fakeBroker) seen() []brokerRequest {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]brokerRequest(nil), b.requests...)
+}
+
+// fakeGit puts a git on PATH that records its argv and answers the three read-only
+// questions the push step asks: no ref yet, nothing dirty, one commit to push. It
+// returns the directory holding it.
+func fakeGit(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$FM_FAKE_GIT_LOG"
+case " $* " in
+  *" rev-parse "*) exit 1 ;;
+  *" rev-list "*) printf '1\n' ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FM_FAKE_GIT_LOG", filepath.Join(dir, "git.log"))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return dir
+}
+
+// repositoryRunEnv is the state one repository-mode run needs from the test: no VM
+// (a fake limactl), a guest home the run may write to, and a git that records instead
+// of reaching a network.
+type repositoryRunEnv struct {
+	home       string
+	gitLog     string
+	limactlLog string
+}
+
+func newRepositoryRunEnv(t *testing.T, mounts string) repositoryRunEnv {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	gitBin := fakeGit(t)
+	// The clone and the push run in a login shell, because that is where the guest
+	// exports its egress proxy. A login shell rebuilds PATH before the command runs, so
+	// the fake git also has to be reachable the way a login shell reaches it - through
+	// the profile this HOME owns. Without this the tests would either use the host's
+	// real git or, on a machine without one, fail on a login shell's PATH rather than on
+	// the code under test.
+	// The banner is on purpose: a guest's login shell may print something of its own
+	// (a consumer's home-manager activation can add profile scripts), and the clone's
+	// path has to survive that rather than becoming the first line of it.
+	profile := "echo 'crew-sandbox test login shell'\nexport PATH='" + gitBin + "':\"$PATH\"\n"
+	if err := os.WriteFile(filepath.Join(home, ".profile"), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return repositoryRunEnv{
+		home:       home,
+		gitLog:     filepath.Join(gitBin, "git.log"),
+		limactlLog: fakeLimactl(t, mounts),
+	}
+}
+
+func (e repositoryRunEnv) gitArgv(t *testing.T) string {
+	t.Helper()
+	logged, err := os.ReadFile(e.gitLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(logged)
+}
+
+func TestRepositoryModeClonesAndPushesWithoutAHostMount(t *testing.T) {
+	// The whole point: the guest gets a clone on its own disk, and the change leaves
+	// as a branch. Nothing from the host is mounted, so nothing the agent plants can
+	// run on the operator's machine.
+	env := newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+
+	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	mounts, err := os.ReadFile(env.limactlLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(mounts), "mounts +=") {
+		t.Fatalf("repository mode asked limactl for a mount:\n%s", mounts)
+	}
+	if !strings.Contains(string(mounts), "--workdir "+filepath.Join(env.home, "work", "task-1")) {
+		t.Fatalf("the command did not run in the guest's clone:\n%s", mounts)
+	}
+
+	git := env.gitArgv(t)
+	for _, want := range []string{
+		"clone --quiet https://github.com/acme/widget.git",
+		"switch --quiet --create agent/task-1",
+		"push --quiet --force origin refs/heads/agent/task-1:refs/heads/agent/task-1",
+	} {
+		if !strings.Contains(git, want) {
+			t.Fatalf("the guest never ran %q; git argv was:\n%s", want, git)
+		}
+	}
+}
+
+func TestRepositoryModeKeepsTheTokenOutOfEveryArgv(t *testing.T) {
+	// The token reaches the guest through the credential helper's file, not through an
+	// argv: an argument is visible to every process in the guest, so the only place it
+	// may appear is the 0600 file that is removed at teardown.
+	env := newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+
+	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if strings.Contains(env.gitArgv(t), testToken) {
+		t.Fatalf("the token appeared in a git argument:\n%s", env.gitArgv(t))
+	}
+	limactl, err := os.ReadFile(env.limactlLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(limactl), testToken) {
+		t.Fatalf("the token appeared in a limactl argument:\n%s", limactl)
+	}
+	// And the step that carries it is the agent wrapper, like every other guest command.
+	if !strings.Contains(string(limactl), "sudo -n -u agent -H -- bash -c") {
+		t.Fatalf("the credential was written as some other account:\n%s", limactl)
+	}
+}
+
+func TestRepositoryModeHandsTheTokenToTheGuestAndTakesItBack(t *testing.T) {
+	// The broker is asked for one token for one task and one repository, the guest can
+	// read it while the command runs, and neither side still holds it afterwards.
+	env := newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+
+	observed := filepath.Join(env.home, "observed-token")
+	command := "test -x \"$HOME/.crew/credential.sh\" && cp \"$HOME/.crew/token\" " + observed
+	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "sh", "-c", command}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	got, err := os.ReadFile(observed)
+	if err != nil {
+		t.Fatalf("the guest never saw a token: %v", err)
+	}
+	if string(got) != testToken {
+		t.Fatalf("the guest saw %q, want %q", got, testToken)
+	}
+	if _, err := os.Stat(filepath.Join(env.home, ".crew")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the credential directory outlived the run: %v", err)
+	}
+
+	var minted, revoked bool
+	for _, request := range broker.seen() {
+		switch {
+		case request.Method == http.MethodPost && request.Path == "/token":
+			minted = true
+			var body map[string]string
+			if err := json.Unmarshal([]byte(request.Body), &body); err != nil {
+				t.Fatalf("the mint body was not json: %v", err)
+			}
+			if body["task"] != "task-1" || body["repo"] != "acme/widget" {
+				t.Fatalf("minted for %+v, want task-1 of acme/widget", body)
+			}
+		case request.Method == http.MethodDelete && request.Path == "/token/task-1":
+			revoked = true
+		}
+	}
+	if !minted {
+		t.Fatal("the run never asked the broker for a token")
+	}
+	if !revoked {
+		t.Fatalf("the run never revoked its token; the broker saw %+v", broker.seen())
+	}
+}
+
+func TestRepositoryModeRefusesAnUnreachableBroker(t *testing.T) {
+	// A run that cannot publish leaves nothing to review, so the missing broker has to
+	// fail the run before the agent starts rather than at the push.
+	t.Setenv("HOME", t.TempDir())
+	fakeLimactl(t, "")
+	// A port nothing is listening on: bind one, note it, and give it back.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	listener.Close()
+
+	err = run([]string{"run", "--repository", "acme/widget", "--broker-port", port, "--", "true"})
+	if err == nil {
+		t.Fatal("repository mode started with no broker running")
+	}
+	if !strings.Contains(err.Error(), "not answering") {
+		t.Fatalf("the refusal does not name the broker: %v", err)
+	}
+}
+
+func TestRepositoryModeRefusesARepositoryTheBrokerWillNotMintFor(t *testing.T) {
+	newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+
+	err := run([]string{"run", "--repository", "someone/else", "--broker-port", broker.port(t), "--", "true"})
+	if err == nil {
+		t.Fatal("repository mode started for a repository outside the allowlist")
+	}
+	if !strings.Contains(err.Error(), "allowlist") || !strings.Contains(err.Error(), "someone/else") {
+		t.Fatalf("the refusal does not name the repository and the allowlist: %v", err)
+	}
+}
+
+func TestRepositoryModeRefusesAMintTheBrokerRejects(t *testing.T) {
+	// The broker's own explanation has to survive: it is what tells the operator which
+	// lock refused, and a bare status code would hide it.
+	newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+	broker.mintStatus = http.StatusConflict
+	broker.mintMessage = "task-1 already holds a token; revoke it first"
+
+	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"})
+	if err == nil {
+		t.Fatal("repository mode started after the broker refused to mint")
+	}
+	if !strings.Contains(err.Error(), "already holds a token") {
+		t.Fatalf("the broker's refusal was lost: %v", err)
+	}
+}
+
+func TestRepositoryModeRefusesAnInstanceWithAMount(t *testing.T) {
+	// An instance created with a workspace keeps that mount for its whole life, so
+	// repository mode must refuse rather than run with a host directory still attached.
+	dir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	fakeGit(t)
+	fakeLimactl(t, mountJSON(t, dir, false))
+	broker := newFakeBroker(t, "acme/widget")
+
+	err := run([]string{"run", "--repository", "acme/widget", "--broker-port", broker.port(t), "--", "true"})
+	if !errors.Is(err, lima.ErrMountsNotApplied) {
+		t.Fatalf("repository mode ran against an instance with a mount: %v", err)
+	}
+}
+
+func TestRepositoryModeRefusesAFlagItWouldIgnore(t *testing.T) {
+	// Each of these would otherwise run a different run than the operator described:
+	// a mount they believe is gone, a writable mount that was never applied, a command
+	// run somewhere other than the clone.
+	t.Setenv("HOME", t.TempDir())
+	broker := newFakeBroker(t, "acme/widget")
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "a workspace alongside a repository",
+			args: []string{"--workspace", t.TempDir()},
+			want: "--repository and --workspace are exclusive",
+		},
+		{
+			name: "writable without a mount",
+			args: []string{"--writable"},
+			want: "--writable makes --workspace writable",
+		},
+		{
+			name: "a workdir other than the clone",
+			args: []string{"--workdir", "/tmp"},
+			want: "--workdir is not used with --repository",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			args := append([]string{"run", "--repository", "acme/widget", "--broker-port", broker.port(t)}, c.args...)
+			args = append(args, "--", "true")
+			err := run(args)
+			if err == nil {
+				t.Fatalf("run accepted %s", c.name)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("the refusal does not say %q: %v", c.want, err)
+			}
+		})
+	}
+}
+
+func TestRepositoryModeRefusesASecondRepository(t *testing.T) {
+	// One token, one repository, one branch. A second repository has nowhere to go, so
+	// the refusal names both rather than silently taking the last one.
+	t.Setenv("HOME", t.TempDir())
+	broker := newFakeBroker(t, "acme/widget", "acme/gadget")
+	for _, value := range []struct {
+		name string
+		args []string
+	}{
+		{"two flags", []string{"--repository", "acme/widget", "--repository", "acme/gadget"}},
+		{"one comma-separated value", []string{"--repository", "acme/widget,acme/gadget"}},
+	} {
+		t.Run(value.name, func(t *testing.T) {
+			args := append([]string{"run"}, value.args...)
+			args = append(args, "--broker-port", broker.port(t), "--", "true")
+			err := run(args)
+			if err == nil {
+				t.Fatal("run accepted two repositories")
+			}
+			if !strings.Contains(err.Error(), "one token, one repository, one branch") {
+				t.Fatalf("the refusal does not name the decision: %v", err)
+			}
+		})
+	}
+}
+
+func TestRepositoryModeRefusesANameItCannotUse(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	broker := newFakeBroker(t, "acme/widget")
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"a repository without an owner", []string{"--repository", "widget"}},
+		{"a task that climbs out of the work area", []string{"--repository", "acme/widget", "--task", ".."}},
+		{"a task ending in a dot, which git refuses as a ref", []string{"--repository", "acme/widget", "--task", "task."}},
+		{"a task with a slash", []string{"--repository", "acme/widget", "--task", "a/b"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			args := append([]string{"run"}, c.args...)
+			args = append(args, "--broker-port", broker.port(t), "--", "true")
+			if err := run(args); err == nil {
+				t.Fatalf("run accepted %s", c.name)
+			}
+		})
+	}
+}
+
+func TestRunRefusesARepositoryFlagWithoutARepository(t *testing.T) {
+	// --task and --broker-port name things that only exist in repository mode.
+	// Ignoring them would run a different run than the operator described.
+	fakeLimactl(t, "")
+	for _, args := range [][]string{
+		{"run", "--task", "task-1", "--", "true"},
+		{"run", "--broker-port", "3129", "--", "true"},
+	} {
+		err := run(args)
+		if err == nil {
+			t.Fatalf("run accepted %v", args)
+		}
+		if !strings.Contains(err.Error(), "pass --repository too") {
+			t.Fatalf("the refusal does not name the missing flag: %v", err)
+		}
+	}
+}
+
+func TestValidTask(t *testing.T) {
+	for _, task := range []string{"crew-7f3a", "task_1", "a", "A1.b-c_d"} {
+		if !validTask(task) {
+			t.Errorf("validTask(%q) = false, want true", task)
+		}
+	}
+	for _, task := range []string{"", ".", "..", ".hidden", "task.", "a..b", "a/b", "a b", strings.Repeat("x", 129)} {
+		if validTask(task) {
+			t.Errorf("validTask(%q) = true, want false", task)
+		}
+	}
+}
+
+func TestRepositoryListRefusesASecondRepository(t *testing.T) {
+	var list repositoryList
+	if err := list.Set("acme/widget"); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0] != "acme/widget" {
+		t.Fatalf("Set left %v", list)
+	}
+	// Repeating the same repository is the same ask, so it is not a second one.
+	if err := list.Set("acme/widget"); err != nil {
+		t.Fatalf("a duplicate repository was refused: %v", err)
+	}
+	if err := list.Set("acme/gadget"); err == nil {
+		t.Fatal("a second repository was accepted")
+	}
+	if err := list.Set(""); err == nil {
+		t.Fatal("an empty value was accepted")
+	}
+}
+
+func TestNewTaskIsUsableAndDistinct(t *testing.T) {
+	seen := map[string]bool{}
+	for range 20 {
+		task, err := newTask()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !validTask(task) {
+			t.Fatalf("newTask produced %q, which validTask refuses", task)
+		}
+		if seen[task] {
+			t.Fatalf("newTask produced %q twice", task)
+		}
+		seen[task] = true
+	}
+}
+
+// TestGuestScriptsUseGitTheWayGitWorks runs the scripts that talk to git against a
+// real repository. The fake git in the other tests checks what this tool asks for;
+// this one checks that git accepts the ask - the branch creation, the count that
+// decides whether anything leaves, the refspec, and the credential helper's answer.
+func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the guest scripts have nothing to talk to")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// Install the shipped helper and token exactly as the guest does, so the credential
+	// assertion below exercises the real script rather than a copy of it.
+	for _, file := range []struct{ name, content, mode string }{
+		{"credential.sh", credentialHelper, "0700"},
+		{"token", testToken, "0600"},
+	} {
+		argv := []string{"-c", installScript, "crew-sandbox", file.name, file.mode}
+		cmd := exec.Command("bash", argv...)
+		cmd.Stdin = strings.NewReader(file.content)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("installing %s: %v\n%s", file.name, err, out)
+		}
+	}
+
+	// Git asks the helper for a username and a password; the answer has to be the two
+	// lines GitHub App installation tokens authenticate with.
+	fill := exec.Command(gitBin, "-c", "credential.helper="+filepath.Join(home, ".crew", "credential.sh"), "credential", "fill")
+	fill.Stdin = strings.NewReader("protocol=https\nhost=github.com\n\n")
+	fill.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	answer, err := fill.Output()
+	if err != nil {
+		t.Fatalf("git credential fill failed: %v", err)
+	}
+	for _, want := range []string{"username=x-access-token", "password=" + testToken} {
+		if !strings.Contains(string(answer), want) {
+			t.Fatalf("the helper answered %q, which does not contain %q", answer, want)
+		}
+	}
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", origin)
+	seed := t.TempDir()
+	gitIn(t, gitBin, seed, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "README.md")
+	gitIn(t, gitBin, seed, "-c", "user.name=seed", "-c", "user.email=seed@example.com", "commit", "--quiet", "-m", "seed")
+	gitIn(t, gitBin, seed, "remote", "add", "origin", origin)
+	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
+
+	work := filepath.Join(home, "work", "task-1")
+	gitIn(t, gitBin, "", "clone", "--quiet", origin, work)
+	gitIn(t, gitBin, work, "switch", "--quiet", "--create", "agent/task-1")
+
+	if dirty := bashScript(t, statusScript, work); strings.TrimSpace(dirty) != "" {
+		t.Fatalf("a clean clone reported changes: %q", dirty)
+	}
+	if err := os.WriteFile(filepath.Join(work, "change.txt"), []byte("work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if dirty := bashScript(t, statusScript, work); strings.TrimSpace(dirty) == "" {
+		t.Fatal("status --porcelain did not report an uncommitted file")
+	}
+	gitIn(t, gitBin, work, "add", "change.txt")
+	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "work")
+
+	// One commit is waiting to leave, the push carries it, and afterwards nothing is.
+	if pending := bashScript(t, pendingScript, work, "task-1"); strings.TrimSpace(pending) != "1" {
+		t.Fatalf("pending count = %q, want 1", pending)
+	}
+	bashScript(t, pushScript, work, "task-1")
+	if pending := bashScript(t, pendingScript, work, "task-1"); strings.TrimSpace(pending) != "0" {
+		t.Fatalf("pending count after push = %q, want 0", pending)
+	}
+
+	pushed := strings.TrimSpace(gitIn(t, gitBin, origin, "rev-parse", "refs/heads/agent/task-1"))
+	if pushed != strings.TrimSpace(gitIn(t, gitBin, work, "rev-parse", "HEAD")) {
+		t.Fatalf("origin has %s on agent/task-1, the clone has %s", pushed, gitIn(t, gitBin, work, "rev-parse", "HEAD"))
+	}
+
+	// A second run of the same task must not fail on a non-fast-forward, and must not
+	// claim there is something to push when there is not.
+	bashScript(t, pushScript, work, "task-1")
+}
+
+// gitIn runs git in dir and returns its output, failing the test on a non-zero exit.
+func gitIn(t *testing.T, gitBin, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(gitBin, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return string(out)
+}
+
+// bashScript runs one of the guest scripts with its arguments, as the guest would.
+func bashScript(t *testing.T, script string, args ...string) string {
+	t.Helper()
+	argv := append([]string{"-c", script, "crew-sandbox"}, args...)
+	cmd := exec.Command("bash", argv...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("script failed: %v\n%s", err, out)
+	}
+	return string(out)
+}
+
+func TestCheckRefusesTwoModesAtOnce(t *testing.T) {
+	// The guest phase asserts on one setup or the other. Being told both would let a
+	// gate run that proves neither, so the refusal comes before any gate is staged.
+	err := run([]string{"check", "guest", "--repository", "acme/widget", "--workspace", t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "exclusive") {
+		t.Fatalf("check accepted a repository and a workspace: %v", err)
+	}
+	if err := run([]string{"check", "guest", "--repository", "widget"}); err == nil {
+		t.Fatal("check accepted a repository that is not OWNER/NAME")
+	}
+}
