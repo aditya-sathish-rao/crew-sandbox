@@ -23,14 +23,18 @@ base="http://127.0.0.1:${CREW_BROKER_PORT:-3139}"
 task="gate-$$"
 token=""
 full=""
-agent_branch=""
+api_branch=""
+push_branch=""
 
 # shellcheck disable=SC2329  # invoked by the EXIT trap below
 cleanup() {
-  # The branch goes first: deleting it needs the token, and the revoke below kills it.
-  if [[ -n "$token" && -n "$full" && -n "$agent_branch" ]]; then
-    curl -sS -m 20 -o /dev/null -X DELETE -H "Authorization: token $token" \
-      "https://api.github.com/repos/${full}/git/refs/heads/${agent_branch}" 2>/dev/null || true
+  # The branches go first: deleting them needs the token, and the revoke below kills it.
+  if [[ -n "$token" && -n "$full" ]]; then
+    for branch in "$api_branch" "$push_branch"; do
+      [[ -n "$branch" ]] || continue
+      curl -sS -m 20 -o /dev/null -X DELETE -H "Authorization: token $token" \
+        "https://api.github.com/repos/${full}/git/refs/heads/${branch}" 2>/dev/null || true
+    done
   fi
   if [[ -n "$token" ]]; then
     curl -sS -m 10 -o /dev/null -X DELETE "$base/token/$task" 2>/dev/null || true
@@ -133,15 +137,15 @@ with_branch() {
 }
 
 # 1. The token may write an agent branch. This is the work it is minted for.
-agent_branch="agent/gate-${task}"
+api_branch="agent/gate-${task}"
 created=0
 if [[ -n "$main_sha" ]]; then
   code=$(gh_api POST "/repos/${full}/git/refs" "$body" \
     -H 'content-type: application/json' \
-    -d "{\"ref\":\"refs/heads/${agent_branch}\",\"sha\":\"${main_sha}\"}")
+    -d "{\"ref\":\"refs/heads/${api_branch}\",\"sha\":\"${main_sha}\"}")
   if [[ "$code" == 201 ]]; then
     created=1
-    pass "the token creates an agent branch (${agent_branch})"
+    pass "the token creates an agent branch (${api_branch})"
   else
     flunk "the token creates an agent branch (got ${code}: $(jq -r '.message // ""' "$body"))"
   fi
@@ -151,7 +155,7 @@ fi
 
 if [[ "$created" -eq 1 ]]; then
   code=$(gh_api PUT "/repos/${full}/contents/${probe_path}" "$body" \
-    -H 'content-type: application/json' -d "$(with_branch "$agent_branch")")
+    -H 'content-type: application/json' -d "$(with_branch "$api_branch")")
   if [[ "$code" == 200 || "$code" == 201 ]]; then
     pass "the token may write an agent branch"
   else
@@ -215,12 +219,16 @@ fi
 # actually performs, through git. The token reaches git the same way the guest's does -
 # a credential helper, not an argv - so it never appears in a process list.
 push_branch="agent/${task}-push"
+pushed=0
 push_dir=$(mktemp -d)
 CREW_GATE_TOKEN="$token"
 export CREW_GATE_TOKEN
 # shellcheck disable=SC2016  # git runs this in its own shell, which expands the token
 push_helper='!f() { echo username=x-access-token; echo "password=$CREW_GATE_TOKEN"; }; f'
-if git -c credential.helper="$push_helper" clone --quiet \
+# The helper list is cleared first: an inherited osxkeychain or gh helper would
+# answer before this one, and then the clone proves the operator's credential rather
+# than the token.
+if git -c credential.helper= -c credential.helper="$push_helper" clone --quiet \
   "https://github.com/${full}.git" "$push_dir/clone" 2>"$push_dir/clone.err"; then
   pass "the token clones the repository over https"
 else
@@ -235,11 +243,10 @@ if [[ -d "$push_dir/clone/.git" ]]; then
   else
     flunk "the gate commits in its clone"
   fi
-  if git -C "$push_dir/clone" -c credential.helper="$push_helper" push --quiet \
-    origin "HEAD:refs/heads/${push_branch}"; then
+  if git -C "$push_dir/clone" -c credential.helper= -c credential.helper="$push_helper" \
+    push --quiet origin "HEAD:refs/heads/${push_branch}"; then
+    pushed=1
     pass "the token pushes an agent branch with git"
-    # So the EXIT trap deletes it: the ref is real, on the operator's repository.
-    agent_branch="$push_branch"
   else
     flunk "the token pushes an agent branch with git"
   fi
@@ -255,14 +262,24 @@ fi
 unset CREW_GATE_TOKEN
 rm -rf "$push_dir"
 
-# 5. The gate cleans up after itself, before the token is revoked.
-if [[ -n "$agent_branch" ]]; then
-  code=$(gh_api DELETE "/repos/${full}/git/refs/heads/${agent_branch}" "$body")
+# 5. The gate cleans up both branches it made, before the token is revoked. The EXIT
+# trap deletes the same two refs, so a failure before this point leaves nothing behind.
+if [[ "$created" -eq 1 ]]; then
+  code=$(gh_api DELETE "/repos/${full}/git/refs/heads/${api_branch}" "$body")
   if [[ "$code" == 204 ]]; then
-    pass "the gate deletes its agent branch"
-    agent_branch=""
+    pass "the gate deletes the branch the API probe wrote (${api_branch})"
+    api_branch=""
   else
-    flunk "the gate deletes its agent branch (got ${code}); remove ${agent_branch} by hand"
+    flunk "the gate deletes the branch the API probe wrote (got ${code}); remove ${api_branch} by hand"
+  fi
+fi
+if [[ "$pushed" -eq 1 ]]; then
+  code=$(gh_api DELETE "/repos/${full}/git/refs/heads/${push_branch}" "$body")
+  if [[ "$code" == 204 ]]; then
+    pass "the gate deletes the branch the git push wrote (${push_branch})"
+    push_branch=""
+  else
+    flunk "the gate deletes the branch the git push wrote (got ${code}); remove ${push_branch} by hand"
   fi
 fi
 

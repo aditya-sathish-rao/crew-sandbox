@@ -43,11 +43,13 @@ var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9
 var taskPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // validTask is the task-id rule at the CLI boundary. It is the broker's
-// [A-Za-z0-9._-]{1,128} narrowed to what a path component and a git ref allow.
+// [A-Za-z0-9._-]{1,128} narrowed to what a path component and a git ref allow:
+// git refuses a ref with ".." in it, one ending in a dot, and one ending in .lock.
 func validTask(task string) bool {
 	return taskPattern.MatchString(task) &&
 		!strings.Contains(task, "..") &&
-		!strings.HasSuffix(task, ".")
+		!strings.HasSuffix(task, ".") &&
+		!strings.HasSuffix(task, ".lock")
 }
 
 // repositoryList is the --repository flag. It refuses a second repository rather
@@ -104,7 +106,7 @@ func runInRepository(
 	task string,
 	brokerPort int,
 	command []string,
-) (err error) {
+) error {
 	// Each of these would otherwise be a quiet lie: a mount the operator believes is
 	// gone, a writable mount that was never applied, or a command run somewhere other
 	// than the clone they asked for.
@@ -118,12 +120,14 @@ func runInRepository(
 		return errors.New("run: --workdir is not used with --repository; the command runs in the guest's clone")
 	}
 	if task == "" {
-		if task, err = newTask(); err != nil {
+		named, err := newTask()
+		if err != nil {
 			return err
 		}
+		task = named
 	}
 	if !validTask(task) {
-		return fmt.Errorf("run: --task %q must start with a letter or digit and use only A-Z, a-z, 0-9, '.', '_' and '-', with no '..'", task)
+		return fmt.Errorf("run: --task %q must start with a letter or digit and use only A-Z, a-z, 0-9, '.', '_' and '-', with no '..' and not ending in '.lock'", task)
 	}
 	repo := repositories[0]
 	brokerURL := fmt.Sprintf("http://127.0.0.1:%d", brokerPort)
@@ -157,7 +161,7 @@ func runInRepository(
 		revokeCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		if revokeErr := broker.Revoke(revokeCtx, brokerURL, task); revokeErr != nil {
-			err = errors.Join(err, fmt.Errorf("run: the broker did not revoke the token for %s: %w", task, revokeErr))
+			fmt.Fprintf(os.Stderr, "crew-sandbox: the broker did not revoke the token for %s: %v\n", task, revokeErr)
 		}
 	}()
 
@@ -261,6 +265,19 @@ func prepareClone(g lima.Guest, repo, task string) (string, error) {
 
 // publishBranch pushes the task branch and tells the operator what to review.
 func publishBranch(g lima.Guest, repo, task, work string) error {
+	branch := "agent/" + task
+	out, err := guestShell(g, false, unpublishedScript, work, task)
+	if err != nil {
+		return fmt.Errorf("run: the guest could not tell what %s holds: %w", work, err)
+	}
+	if report := strings.TrimSpace(out); report != "" {
+		// Only the task branch leaves the guest, so work anywhere else would be dropped
+		// without a word once the guest is destroyed. Naming it is the whole point.
+		return fmt.Errorf(
+			"run: %s does not hold everything in %s (%s); commit the work on %s so it can leave the guest",
+			branch, work, strings.ReplaceAll(report, "\n", "; "), branch,
+		)
+	}
 	dirty, err := guestShell(g, false, statusScript, work)
 	if err != nil {
 		return fmt.Errorf("run: the guest could not inspect %s: %w", work, err)
@@ -276,7 +293,7 @@ func publishBranch(g lima.Guest, repo, task, work string) error {
 		)
 	}
 
-	out, err := guestShell(g, false, pendingScript, work, task)
+	out, err = guestShell(g, false, pendingScript, work, task)
 	if err != nil {
 		return fmt.Errorf("run: the guest could not read the branch to push: %w", err)
 	}
@@ -343,13 +360,17 @@ helper="$HOME/.crew/credential.sh"
 branch="agent/$task"
 mkdir -p "$HOME/work"
 if [ -d "$work/.git" ]; then
-  git -C "$work" -c credential.helper="$helper" fetch --quiet origin
+  git -C "$work" -c credential.helper="$helper" fetch --prune --quiet origin
 else
   git -c credential.helper="$helper" clone --quiet "https://github.com/$repo.git" "$work"
 fi
 if git -C "$work" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
   git -C "$work" switch --quiet "$branch"
 else
+  if git -C "$work" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
+    printf 'origin already has %s and this clone does not, so creating it here would replace the branch on origin with work that does not contain what was pushed; reuse the guest clone that holds it, or run with a new task id\n' "$branch" >&2
+    exit 1
+  fi
   git -C "$work" switch --quiet --create "$branch"
 fi
 printf 'crew-work-path=%s\n' "$work"
@@ -357,6 +378,29 @@ printf 'crew-work-path=%s\n' "$work"
 
 // statusScript lists what the clone holds that no commit does. $1 is the work area.
 const statusScript = `git -C "$1" status --porcelain`
+
+// unpublishedScript names the committed work in the clone that agent/<task> would not
+// carry: the ref HEAD is on when it is not the task branch, and any other local branch
+// holding commits no ref on origin has. $1 is the work area and $2 the task id.
+const unpublishedScript = `set -eu
+work=$1
+branch="agent/$2"
+if ! head=$(git -C "$work" symbolic-ref --quiet --short HEAD); then
+  head="detached at $(git -C "$work" rev-parse --short HEAD)"
+fi
+if [ "$head" != "$branch" ]; then
+  printf 'HEAD is %s, not %s\n' "$head" "$branch"
+fi
+for ref in $(git -C "$work" for-each-ref --format='%(refname:short)' refs/heads); do
+  if [ "$ref" = "$branch" ]; then
+    continue
+  fi
+  count=$(git -C "$work" rev-list --count "refs/heads/$ref" --not --remotes=origin)
+  if [ "$count" -gt 0 ]; then
+    printf '%s holds %s commit(s) origin does not have\n' "$ref" "$count"
+  fi
+done
+`
 
 // pendingScript counts the commits the task branch has that no ref on origin has.
 // $1 is the work area and $2 the task id.

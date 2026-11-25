@@ -75,11 +75,15 @@ What happens, in order:
 3. The command runs in that clone as the `agent` account.
 4. What the agent committed is pushed to `refs/heads/agent/<task>` with the same token,
    which is then removed from the guest and revoked. Uncommitted changes are reported and
-   left in the clone, not committed on the agent's behalf.
+   left in the clone, not committed on the agent's behalf. So are commits on any other
+   branch, or on a detached HEAD: only `agent/<task>` leaves, so the run names where the
+   clone actually is and refuses to publish instead of leaving the work behind silently.
 5. You review the branch as an ordinary pull request and merge or discard it.
 
 `--task NAME` names the work area and the branch instead of generating `crew-<hex>`, which
-is how a run picks up the clone an earlier run of the same task left behind. `--broker-port`
+is how a run picks up the clone an earlier run of the same task left behind. A clone that
+does not hold `agent/<task>` while origin already does is refused instead of replacing
+what was pushed: reuse the guest clone that holds it, or use a new task id. `--broker-port`
 names the broker when it is not listening on 3129. One task takes one repository: the token
 is scoped to a single repository and the work leaves as a single branch, so a second
 `--repository` is refused rather than quietly dropped.

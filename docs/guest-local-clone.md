@@ -97,14 +97,22 @@ crew-sandbox: pushed agent/crew-7f3a1c02 to acme/widget; review it with, in a ho
   gh pr create --head agent/crew-7f3a1c02
 ```
 
-The task id is validated (`[A-Za-z0-9._-]{1,128}`, no `..`, not ending in a dot), so
-it can be used directly as a ref component and a directory name.
+The task id is validated (`[A-Za-z0-9._-]{1,128}`, no `..`, not ending in a dot or
+`.lock`), so it can be used directly as a ref component and a directory name.
 
 `--task NAME` reuses the work area an earlier run of the same task left behind: the
 prepare step fetches into the existing clone and switches back to `agent/<task>`.
 Pushing force-replaces that one ref, because a re-run of a task should replace its
 own branch rather than fail on a non-fast-forward; the token still cannot touch the
 default branch.
+
+Two situations stop the run instead of guessing, because only `agent/<task>` leaves
+the guest. If the clone is not on `agent/<task>` when the command ends - the agent
+committed on another branch, or on a detached HEAD - the run names where HEAD is
+and refuses to publish. And if a clone does not hold `agent/<task>` while origin
+already does, the prepare step refuses rather than create the branch from the
+default branch and force-replace what was pushed: reuse the clone that holds it, or
+run with a new task id.
 
 ## Resolved decisions
 
