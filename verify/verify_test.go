@@ -49,6 +49,7 @@ func TestStageShipsEveryRunner(t *testing.T) {
 	}
 	for _, path := range []string{
 		driver,
+		filepath.Join(dir, "gates", "headless.sh"),
 		filepath.Join(dir, "redteam", "redteam.sh"),
 		filepath.Join(dir, "gates", "broker-ruleset.json"),
 	} {

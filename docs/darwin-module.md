@@ -62,7 +62,9 @@ Two consequences follow, and they are the whole answer to step 6:
 
 - The services start **at login** and stop when the last session ends. A Mac that reboots
   unattended has no egress proxy until someone logs in, so the guest's way out is closed
-  until then. That is the correct failure direction — closed, not open.
+  until then. That is the correct failure direction — closed, not open. The one way to
+  change it is the opt-in [`headless.autoLogin`](#headless), which trades the login
+  password for that unattended boot.
 - A first start after login needs a human click unless the operator has enrolled the agent
   and granted it a Temporary Access Grant. The module's `KeepAlive` waits 30 seconds
   between restarts so a slow prompt is not mistaken for a crash loop.
@@ -88,3 +90,78 @@ bad option or `ProgramArguments` type fails `nix flake check` instead of surfaci
 that the provider and Secret Name arrive as flags, and that the log directory is created at
 activation — launchd will not create it, and a job whose `StandardOutPath` parent is missing
 fails to spawn without a useful error.
+
+## Headless
+
+Phase 0 of the plan is a machine that comes back on its own: never asleep, back after a
+power cut, and with the two user agents running when it boots. Those are settings in
+`services.crew-sandbox.headless`, applied by `darwin-rebuild switch` instead of by hand:
+
+| Option | Default | What it writes |
+| ------ | ------- | -------------- |
+| `headless.stayAwake` | `true` | nix-darwin's `power.sleep.computer` and `power.sleep.harddisk` as `"never"`; activation runs `systemsetup -setComputerSleep never` and `-setHardDiskSleep never`. |
+| `headless.restartAfterPowerFailure` | `true` | nix-darwin's `power.restartAfterPowerFailure`; activation runs `systemsetup -setRestartPowerFailure on`. |
+| `headless.autoLogin` | `false` | `system.defaults.loginwindow.autoLoginUser = system.primaryUser`, and nothing else. |
+
+The power settings are `mkDefault` definitions, so a consumer that already manages
+`power.*` keeps its own value and the module does not collide with it. That is why the
+readiness gate below exists: a `mkDefault` can lose silently, so the gate reads what the
+machine applied rather than trusting the module. `headless.autoLogin` is a plain
+definition rather than a default: it writes nothing unless it is turned on, and two places
+naming the same login-window account is a conflict worth seeing, not a value to merge.
+
+Both power settings have options in this flake's pinned `nix-darwin-26.05`, so no
+activation script of this module's own runs `pmset` or `systemsetup`; if a future pin
+drops them, `nix flake check` fails before a machine does.
+
+`restartAfterPowerFailure` is not supported on every Mac, notably some notebooks, and
+nix-darwin refuses to activate a configuration that sets it on such a machine. Set
+`headless.restartAfterPowerFailure = false` there; on the Mac mini that runs the crew it is
+supported, and it is the setting Phase 0's power-cut test needs.
+
+### Auto-login is opt-in, and its password step is yours
+
+`headless.autoLogin = true` writes the login window's `autoLoginUser`. That is all a Nix
+configuration can write, because macOS also needs `/etc/kcpassword`: the account's password
+obfuscated with the fixed key `loginwindow` uses. Obfuscated is not encrypted, so this
+module never writes that file and no password ever enters the Nix store. The step is the
+operator's, once per host:
+
+1. Make sure FileVault is off. With FileVault on, the disk is locked at boot and no login
+   session can start before someone unlocks it, so auto-login cannot help.
+2. Set `headless.autoLogin = true` in the consumer's configuration and run
+   `darwin-rebuild switch`. The module has now named the user in the login window.
+3. Turn on automatic login for that user in System Settings › Users & Groups
+   ("Automatically log in as", or under "Login Options" on older macOS). macOS asks for
+   the password and writes `/etc/kcpassword` itself, root-owned mode 0600. It writes the
+   same `autoLoginUser` key, so the two agree.
+4. Confirm: `crew-sandbox check headless --login-user "$USER"`.
+
+A host with no FileVault can write the file with `sudo` and a tool that implements the
+`kcpassword` obfuscation instead of step 3. The gate checks only that the file exists,
+root-owned and mode 0600. A readable copy is a readable password, which is the property
+that matters here.
+
+With `headless.autoLogin` off (the default), the gate's login line says auto-login is off
+and the services start when a person logs in. It fails if the login window was set to
+auto-login anyway, because then the configuration and the machine disagree.
+
+The trade is the one stated above, moved one step earlier. Auto-login starts the operator's
+session at the login window, so anyone with physical access has that session, and the
+obfuscated password sits on disk. That is the price of the services starting without a
+person. The alternative - running them as root daemons that the vault approves without a
+human - needs a vault policy and is not decided here, which is exactly why this is an
+option and not the default.
+
+### What the readiness gate proves, and what it does not
+
+`crew-sandbox check headless` runs on the host, reads `pmset -g custom`, `pmset -g`, the
+login window's `defaults` and `launchctl print gui/$(id -u)/...`, and prints one line per
+assertion. It needs no guest, no secret and no root, so it is not part of `check all`; run
+it after every `darwin-rebuild switch`, and especially before the power cut.
+
+It proves the machine's applied settings match the configuration. It does not prove the
+machine survives a power cut, and it does not pull the plug. Phase 0's own gate stays
+manual: cut the power, leave it off for a minute, restore it, and confirm the machine
+answers and the guest still has its egress proxy. This check is what makes that a short
+test instead of a hunt.

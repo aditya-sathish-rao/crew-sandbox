@@ -171,14 +171,17 @@ binary, so the gates that run are the gates that were built.
 | 3.5 broker mints per task | `broker` | a repository outside the allowlist is refused before minting; a minted token sees only its own repository, cannot write the default branch, and stops working after a revoke |
 | the fleet's tools resolve from the store | `toolchain` | `nix` resolves under `/nix/store`, and the store has no registration errors (a location check, not content integrity) |
 | all of the above, adversarially | `redteam` | seven scripted attacks — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted hooks — each blocked with the evidence printed |
+| Phase 0 the host stays up | `headless` | no idle sleep, restart after a power failure, both user agents loaded, and auto-login on only when asked for, with its password file root-owned |
 
-`check all` runs every phase in one process, because a boundary that holds in isolation
-can still fail in combination.
+`check all` runs every guest phase in one process, because a boundary that holds in
+isolation can still fail in combination. `headless` is the one phase outside it: its
+subject is the host's own configuration rather than the guest, it needs no VM, and it is
+run once per host after `darwin-rebuild switch`.
 
 The gate is told the facts it cannot know — the fleet's tools, the model provider's base
-URL, the App ID, the allowlists — because none of them belongs to this repository. A
-phase whose input is missing fails with the reason instead of passing over an assertion
-it could not make.
+URL, the App ID, the allowlists, the account auto-login starts — because none of them
+belongs to this repository. A phase whose input is missing fails with the reason instead
+of passing over an assertion it could not make.
 
 `check redteam` is the adversarial half: a script in `verify/redteam/` that assumes the
 boundary is broken and goes looking for the way through. It reports `BLOCKED`, `ESCAPED`
@@ -234,13 +237,18 @@ on tmpfs and treating a failed copy as a named tampering failure.
   daemon a key without a human: every unattended `av inject` read was recorded as
   `Manual`, while only a tool-specific Authorization Gate answered `Auto`. So the
   services start at login and stop when the last user logs out, and a Mac that reboots
-  unattended has no egress proxy until someone logs in. Running them as root daemons
-  would need a vault policy that approves an exact signed executable without a human —
-  a decision this repository does not make for the operator.
-- **Phase 0 is not implemented here.** The plan's headless-host phase — never sleep,
-  restart after a power cut, autologin — is host configuration this repository does
-  not write. Until the operator's host configuration sets those, Phase 0's own gate
-  (cut the power, come back) cannot be attempted.
+  unattended has no egress proxy until someone logs in - unless the consumer turns on
+  `services.crew-sandbox.headless.autoLogin`, which is off by default. Running them as
+  root daemons would need a vault policy that approves an exact signed executable
+  without a human - a decision this repository does not make for the operator.
+- **Phase 0's settings are written here; its power-cut gate is still manual.**
+  `darwinModules.default` sets the host's idle sleep and restart-after-power-failure
+  settings through nix-darwin's `power` options, and offers the opt-in
+  `headless.autoLogin` described above. The power settings are `mkDefault`, so a
+  consumer's own value wins, and the module never holds a login password: auto-login's
+  `/etc/kcpassword` is the operator's step, and `crew-sandbox check headless` reports
+  whether it is there. That gate reads the applied state on a running host; it does not
+  prove the machine survives a power cut, which is still a step someone runs by hand.
 - **Phase 4's fleet is the consumer's.** The guest module installs no tools and sets
   no git identity. A consumer supplies herdr, firstmate and the rest through
   `extraPackages`, and `crew-sandbox check toolchain --expected-tools …` asserts only

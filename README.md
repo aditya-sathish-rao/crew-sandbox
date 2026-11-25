@@ -13,8 +13,9 @@ be versioned, reviewed and tested on its own.
 the token broker, the egress proxy, the guest's home-manager configuration, the phase gates
 and the nix-darwin host module are here. The gates need a running guest and the operator's
 secrets; a phase whose inputs are missing fails with the reason rather than reporting a
-pass. Phase 0's never-sleep and power settings and the fleet's tools are not: the guest
-module is deliberately empty and a consumer supplies the fleet.
+pass. Phase 0's never-sleep, power-failure and opt-in auto-login settings are in the host
+module, and `crew-sandbox check headless` reads them back from the machine. The fleet's
+tools are not here: the guest module is deliberately empty and a consumer supplies them.
 
 ## Why the boundary exists
 
@@ -116,9 +117,11 @@ agents**, which is the one shape the vault's policy allows:
 They run at login, as you, so the vault's approval prompt lands on a desktop where a
 human can answer it. A system daemon cannot do this: it starts before login, and the
 vault answers a keyless, unattended call with "human approval required". The trade is
-explicit — a Mac that reboots unattended has no egress proxy until someone logs in. See
+explicit — a Mac that reboots unattended has no egress proxy until someone logs in,
+unless the consumer opts into `headless.autoLogin`. See
 [`docs/darwin-module.md`](docs/darwin-module.md) for the measurement behind that choice,
-and [`docs/darwin-authority-shape.md`](docs/darwin-authority-shape.md) for the comparison
+the headless-host options and the manual step auto-login needs, and
+[`docs/darwin-authority-shape.md`](docs/darwin-authority-shape.md) for the comparison
 against a system daemon and against starting the services on demand.
 
 The gateway's token is what a client presents to it; the model key is what the gateway
@@ -204,7 +207,9 @@ $ crew-sandbox check proxy      # the allowlist names hosts, not addresses
 $ crew-sandbox check model      # the key stays on the host
 $ crew-sandbox check broker     # one repo, one token, revoked at teardown
 $ crew-sandbox check redteam    # the adversary: seven ways out, all must fail
-$ crew-sandbox check all        # every phase in one process
+$ crew-sandbox check headless   # the host never sleeps, restarts after a power cut,
+                                # and starts its agents at boot (no guest needed)
+$ crew-sandbox check all        # every phase except headless, in one process
 ```
 
 The gate is told what it cannot know, because none of it belongs to this repository:
@@ -221,6 +226,11 @@ $ crew-sandbox check all \
 named by `--model-key-env`, and `broker` needs `--app-id` and `--other-repo`. A phase
 whose input is missing fails with the reason instead of passing over an assertion it
 could not make.
+
+`check headless` is different: it asserts the host's own settings, needs no guest, and is
+therefore not part of `check all`. Pass `--login-user NAME` when `headless.autoLogin` is
+on, so it can check the login window and the password file; with no flag it expects
+auto-login to be off, which is the module's default.
 
 `check redteam` runs a script that attacks the boundary the way a prompt-injected agent
 would — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted
@@ -244,6 +254,7 @@ run prints. With one expected tool and every input supplied, `check all` prints 
 | `model` | 22 | `--model-upstream`, the model key in the vault, and an applied guest configuration |
 | `broker` | 15 | `--app-id`, `--other-repo`, and the App private key in the vault |
 | `redteam` | 7 | a running guest; one line per attack, `BLOCKED` or `SKIP` |
+| `headless` | 6, or 7 with `--login-user` | the host itself, after `darwin-rebuild switch`; no guest |
 
 `model` is 22 rather than 12 because it re-runs the nine allowlist assertions through the
 keyed proxy: a run that proved the key stays home while the allowlist was wrong would
@@ -256,7 +267,9 @@ Against this repository's guests on 2026-11-23 (aarch64), with `/tmp/test-repo` 
 read-only. `guest` and `redteam` ran on the `crew-sandbox` guest; `model` ran on the older
 `crew` guest, whose existing home-manager generation already carried `pi` (its
 `models.json` was pointed at the new 3130 gateway port and the 3130 firewall rule was
-added to match the current `lima.yaml`). `broker` is a host-only phase.
+added to match the current `lima.yaml`). `broker` is a host-only phase. `headless` is not
+in this transcript: it asserts the host's own settings, and no host has been configured
+with `services.crew-sandbox.headless` yet.
 
 ```console
 $ crew-sandbox check guest --workspace /tmp/test-repo

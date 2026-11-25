@@ -23,9 +23,10 @@ guest is arm64 — and the boundary they measure is that machine's. The README's
 
 A gate is a test of the boundary, not of the code that implements it. It asks the guest
 to do the forbidden thing and requires it to fail, so a change made by hand on a running
-VM is caught. The phases are `guest`, `root`, `toolchain`, `proxy`, `model`, `broker`
-and `redteam`; `all` runs them in one process, which is where failures that only appear
-in combination show up.
+VM is caught. The phases are `guest`, `root`, `toolchain`, `proxy`, `model`, `broker`,
+`redteam` and `headless`; `all` runs every one except `headless` in one process, which is
+where failures that only appear in combination show up. `headless` is the host's own
+settings rather than the guest's, so it needs no VM and is not part of `all`.
 
 `redteam` is the odd one out: an attacker's script rather than a checklist. It reports
 `BLOCKED`, `ESCAPED` or `SKIP` per attempt and keeps a transcript, which is the part an
