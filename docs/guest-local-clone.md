@@ -107,11 +107,12 @@ own branch rather than fail on a non-fast-forward; the token still cannot touch 
 default branch.
 
 Two situations stop the run instead of guessing, because only `agent/<task>` leaves
-the guest. If the clone is not on `agent/<task>` when the command ends - the agent
-committed on another branch, or on a detached HEAD - the run names where HEAD is
-and refuses to publish. And if a clone does not hold `agent/<task>` while origin
-already does, the prepare step refuses rather than create the branch from the
-default branch and force-replace what was pushed: reuse the clone that holds it, or
+the guest. If the clone holds commits on another branch, or on a detached HEAD, that
+`agent/<task>` does not carry, the run names where that work is and refuses to
+publish. Where HEAD happens to sit is not the test: a HEAD whose commit is already on
+`agent/<task>` has nothing to hold back. And if a clone does not hold `agent/<task>`
+while origin already does, the prepare step refuses rather than create the branch from
+the default branch and force-replace what was pushed: reuse the clone that holds it, or
 run with a new task id.
 
 ## Resolved decisions

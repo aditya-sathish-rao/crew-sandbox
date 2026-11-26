@@ -154,7 +154,7 @@ func runInRepository(
 	// makes the token unusable, and it runs even when the guest will not cooperate.
 	defer func() {
 		if started {
-			if _, forgetErr := g.Run([]string{"bash", "-c", forgetScript}, ""); forgetErr != nil {
+			if _, forgetErr := g.Run([]string{"bash", "-c", forgetScript, "crew-sandbox", task}, ""); forgetErr != nil {
 				fmt.Fprintf(os.Stderr, "crew-sandbox: the guest may still hold the token file: %v\n", forgetErr)
 			}
 		}
@@ -169,7 +169,7 @@ func runInRepository(
 		return err
 	}
 	started = true
-	if err := installCredential(g, minted.Token); err != nil {
+	if err := installCredential(g, task, minted.Token); err != nil {
 		return err
 	}
 	work, err := prepareClone(g, repo, task)
@@ -226,12 +226,12 @@ func requireRepository(ctx context.Context, brokerURL, repo string) error {
 // The token arrives on stdin rather than in argv or a host file, and the helper is a
 // separate file rather than an inline `-c` value, so the token never lands in the
 // clone's .git/config, in `ps`, or on the operator's disk.
-func installCredential(g lima.Guest, token string) error {
+func installCredential(g lima.Guest, task, token string) error {
 	for _, file := range []struct{ name, content, mode string }{
 		{"credential.sh", credentialHelper, "0700"},
 		{"token", token, "0600"},
 	} {
-		argv := []string{"bash", "-c", installScript, "crew-sandbox", file.name, file.mode}
+		argv := []string{"bash", "-c", installScript, "crew-sandbox", task, file.name, file.mode}
 		if _, err := g.RunInput(argv, "", file.content); err != nil {
 			return fmt.Errorf("run: the guest would not take the credential file: %w", err)
 		}
@@ -333,21 +333,23 @@ func guestShell(g lima.Guest, login bool, script string, args ...string) (string
 const credentialHelper = `#!/bin/sh
 case "${1:-}" in
   get)
-    [ -r "$HOME/.crew/token" ] || exit 0
-    printf 'username=x-access-token\npassword=%s\n' "$(cat "$HOME/.crew/token")"
+    token="$(dirname "$0")/token"
+    [ -r "$token" ] || exit 0
+    printf 'username=x-access-token\npassword=%s\n' "$(cat "$token")"
     ;;
 esac
 `
 
-// installScript writes one credential file. $1 is the file name inside the guest's
-// credential directory, $2 its mode, and the content arrives on stdin.
+// installScript writes one credential file. $1 is the task, which names the guest's
+// credential directory, $2 the file name inside it, $3 its mode, and the content
+// arrives on stdin. Per task rather than per guest, because two runs share one guest.
 const installScript = `set -eu
-dir="$HOME/.crew"
+dir="$HOME/.crew/$1"
 umask 077
 mkdir -p "$dir"
-chmod 0700 "$dir"
-cat >"$dir/$1"
-chmod "$2" "$dir/$1"
+chmod 0700 "$HOME/.crew" "$dir"
+cat >"$dir/$2"
+chmod "$3" "$dir/$2"
 `
 
 // prepareScript makes the work area a clone on the task's branch. $1 is OWNER/NAME
@@ -356,7 +358,7 @@ const prepareScript = `set -eu
 repo=$1
 task=$2
 work="$HOME/work/$task"
-helper="$HOME/.crew/credential.sh"
+helper="$HOME/.crew/$task/credential.sh"
 branch="agent/$task"
 mkdir -p "$HOME/work"
 if [ -d "$work/.git" ]; then
@@ -380,24 +382,29 @@ printf 'crew-work-path=%s\n' "$work"
 const statusScript = `git -C "$1" status --porcelain`
 
 // unpublishedScript names the committed work in the clone that agent/<task> would not
-// carry: the ref HEAD is on when it is not the task branch, and any other local branch
+// carry: HEAD when it holds commits the task branch does not, and any other local branch
 // holding commits the task branch does not have. $1 is the work area and $2 the task id.
+//
+// Refs are spelled out in full: a short name is disambiguated with a `heads/` prefix when
+// a tag shares it, which would turn refs/heads/<name> into refs/heads/heads/<name>.
 const unpublishedScript = `set -eu
 work=$1
 branch="agent/$2"
-if ! head=$(git -C "$work" symbolic-ref --quiet --short HEAD); then
+ref="refs/heads/$branch"
+if ! head=$(git -C "$work" symbolic-ref --quiet HEAD); then
   head="detached at $(git -C "$work" rev-parse --short HEAD)"
 fi
-if [ "$head" != "$branch" ]; then
-  printf 'HEAD is %s, not %s\n' "$head" "$branch"
+if [ "$head" != "$ref" ] && git -C "$work" rev-parse --verify --quiet HEAD >/dev/null &&
+   [ "$(git -C "$work" rev-list --count HEAD --not "$ref")" -gt 0 ]; then
+  printf 'HEAD is %s, not %s\n' "${head#refs/heads/}" "$branch"
 fi
-for ref in $(git -C "$work" for-each-ref --format='%(refname:short)' refs/heads); do
-  if [ "$ref" = "$branch" ]; then
+for other in $(git -C "$work" for-each-ref --format='%(refname)' refs/heads); do
+  if [ "$other" = "$ref" ]; then
     continue
   fi
-  count=$(git -C "$work" rev-list --count "refs/heads/$ref" --not --remotes=origin "refs/heads/$branch")
+  count=$(git -C "$work" rev-list --count "$other" --not --remotes=origin "$ref")
   if [ "$count" -gt 0 ]; then
-    printf '%s holds %s commit(s) %s does not have\n' "$ref" "$count" "$branch"
+    printf '%s holds %s commit(s) %s does not have\n' "${other#refs/heads/}" "$count" "$branch"
   fi
 done
 `
@@ -411,10 +418,10 @@ const pendingScript = `git -C "$1" rev-list --count "refs/heads/agent/$2" --not 
 // own branch instead of failing on a non-fast-forward. $1 is the work area and $2
 // the task id.
 const pushScript = `set -eu
-git -C "$1" -c credential.helper="$HOME/.crew/credential.sh" \
+git -C "$1" -c credential.helper="$HOME/.crew/$2/credential.sh" \
   push --quiet --force origin "refs/heads/agent/$2:refs/heads/agent/$2"
 `
 
-// forgetScript takes the guest's copy of the token, and the helper that reads it,
-// back out. The clone is left where it is.
-const forgetScript = `rm -rf "$HOME/.crew"`
+// forgetScript takes this task's copy of the token, and the helper that reads it, back
+// out. Other tasks' directories and the clone are left where they are. $1 is the task id.
+const forgetScript = `rm -rf "$HOME/.crew/$1"`

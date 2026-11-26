@@ -102,7 +102,7 @@ func fakeGit(t *testing.T) string {
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> "$FM_FAKE_GIT_LOG"
 case " $* " in
-  *" symbolic-ref "*) printf 'agent/%s\n' "${2##*/}" ;;
+  *" symbolic-ref "*) printf 'refs/heads/agent/%s\n' "${2##*/}" ;;
   *" rev-parse "*) exit 1 ;;
   *" rev-list "*) printf '1\n' ;;
 esac
@@ -226,7 +226,7 @@ func TestRepositoryModeHandsTheTokenToTheGuestAndTakesItBack(t *testing.T) {
 	broker := newFakeBroker(t, "acme/widget")
 
 	observed := filepath.Join(env.home, "observed-token")
-	command := "test -x \"$HOME/.crew/credential.sh\" && cp \"$HOME/.crew/token\" " + observed
+	command := "test -x \"$HOME/.crew/task-1/credential.sh\" && cp \"$HOME/.crew/task-1/token\" " + observed
 	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "sh", "-c", command}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -238,7 +238,7 @@ func TestRepositoryModeHandsTheTokenToTheGuestAndTakesItBack(t *testing.T) {
 	if string(got) != testToken {
 		t.Fatalf("the guest saw %q, want %q", got, testToken)
 	}
-	if _, err := os.Stat(filepath.Join(env.home, ".crew")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(env.home, ".crew", "task-1")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the credential directory outlived the run: %v", err)
 	}
 
@@ -507,11 +507,11 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 
 	// Install the shipped helper and token exactly as the guest does, so the credential
 	// assertion below exercises the real script rather than a copy of it.
-	installGuestCredential(t)
+	installGuestCredential(t, "task-1")
 
 	// Git asks the helper for a username and a password; the answer has to be the two
 	// lines GitHub App installation tokens authenticate with.
-	fill := exec.Command(gitBin, "-c", "credential.helper="+filepath.Join(home, ".crew", "credential.sh"), "credential", "fill")
+	fill := exec.Command(gitBin, "-c", "credential.helper="+filepath.Join(home, ".crew", "task-1", "credential.sh"), "credential", "fill")
 	fill.Stdin = strings.NewReader("protocol=https\nhost=github.com\n\n")
 	fill.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	answer, err := fill.Output()
@@ -525,7 +525,7 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 	}
 
 	origin := filepath.Join(t.TempDir(), "origin.git")
-	gitIn(t, gitBin, "", "init", "--quiet", "--bare", origin)
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
 	seed := t.TempDir()
 	gitIn(t, gitBin, seed, "init", "--quiet", "-b", "main")
 	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
@@ -539,6 +539,10 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 	work := filepath.Join(home, "work", "task-1")
 	gitIn(t, gitBin, "", "clone", "--quiet", origin, work)
 	gitIn(t, gitBin, work, "switch", "--quiet", "--create", "agent/task-1")
+	// A tag whose name is also a branch name: `%(refname:short)` and `--short HEAD` then
+	// hand back a `heads/`-prefixed name, which a script that pastes it into a ref path
+	// turns into refs/heads/heads/... and git refuses.
+	gitIn(t, gitBin, work, "tag", "agent/task-1")
 
 	if dirty := bashScript(t, statusScript, work); strings.TrimSpace(dirty) != "" {
 		t.Fatalf("a clean clone reported changes: %q", dirty)
@@ -575,6 +579,14 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 	if report := strings.TrimSpace(bashScript(t, unpublishedScript, work, "task-1")); report != "" {
 		t.Fatalf("a clone on agent/task-1 with everything pushed reported unpublished work: %q", report)
 	}
+	// Where HEAD sits is not the question; whether it holds work the task branch does
+	// not is. A branch that is only another name for the task tip has nothing to report.
+	gitIn(t, gitBin, work, "switch", "--quiet", "--create", "look")
+	if report := strings.TrimSpace(bashScript(t, unpublishedScript, work, "task-1")); report != "" {
+		t.Fatalf("a branch at the task tip with nothing unpublished was reported as %q", report)
+	}
+	gitIn(t, gitBin, work, "switch", "--quiet", "agent/task-1")
+	gitIn(t, gitBin, work, "branch", "--quiet", "--delete", "look")
 	gitIn(t, gitBin, work, "switch", "--quiet", "--create", "fix")
 	if err := os.WriteFile(filepath.Join(work, "elsewhere.txt"), []byte("work\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -592,8 +604,16 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 		t.Fatalf("a commit left on another branch was not reported from the task branch: %q", report)
 	}
 	gitIn(t, gitBin, work, "checkout", "--quiet", "--detach")
+	if report := bashScript(t, unpublishedScript, work, "task-1"); strings.Contains(report, "detached") {
+		t.Fatalf("a detached HEAD at the task tip was reported as %q", report)
+	}
+	if err := os.WriteFile(filepath.Join(work, "detached.txt"), []byte("work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, work, "add", "detached.txt")
+	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "detached")
 	if report := bashScript(t, unpublishedScript, work, "task-1"); !strings.Contains(report, "detached") {
-		t.Fatalf("a detached HEAD was reported as %q", report)
+		t.Fatalf("a detached HEAD with a new commit was reported as %q", report)
 	}
 	gitIn(t, gitBin, work, "switch", "--quiet", "agent/task-1")
 
@@ -610,6 +630,12 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 	if pushed := strings.TrimSpace(gitIn(t, gitBin, origin, "rev-parse", "refs/heads/agent/task-1")); pushed != strings.TrimSpace(gitIn(t, gitBin, work, "rev-parse", "HEAD")) {
 		t.Fatalf("the merged commit did not reach origin: origin has %s, the clone has %s", pushed, gitIn(t, gitBin, work, "rev-parse", "HEAD"))
 	}
+
+	// An orphan branch holds no commits, so nothing on it would be dropped either.
+	gitIn(t, gitBin, work, "switch", "--quiet", "--orphan", "empty")
+	if report := bashScript(t, unpublishedScript, work, "task-1"); strings.TrimSpace(report) != "" {
+		t.Fatalf("an orphan branch with no commits was reported as unpublished: %q", report)
+	}
 }
 
 // TestPrepareCloneKeepsTheBranchOnOrigin covers the two ways a reused --task can meet
@@ -623,7 +649,7 @@ func TestPrepareCloneKeepsTheBranchOnOrigin(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	installGuestCredential(t)
+	installGuestCredential(t, "task-1")
 
 	origin := filepath.Join(t.TempDir(), "origin.git")
 	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
@@ -731,20 +757,67 @@ func bashScriptErr(t *testing.T, script string, args ...string) (string, error) 
 	return string(out), err
 }
 
-// installGuestCredential writes the shipped helper and token into $HOME/.crew, as
-// installCredential does through the guest.
-func installGuestCredential(t *testing.T) {
+// installGuestCredential writes the shipped helper and token into $HOME/.crew/<task>,
+// as installCredential does through the guest.
+func installGuestCredential(t *testing.T, task string) {
+	t.Helper()
+	installGuestToken(t, task, testToken)
+}
+
+// installGuestToken is installGuestCredential with a token the caller chooses.
+func installGuestToken(t *testing.T, task, token string) {
 	t.Helper()
 	for _, file := range []struct{ name, content, mode string }{
 		{"credential.sh", credentialHelper, "0700"},
-		{"token", testToken, "0600"},
+		{"token", token, "0600"},
 	} {
-		argv := []string{"-c", installScript, "crew-sandbox", file.name, file.mode}
+		argv := []string{"-c", installScript, "crew-sandbox", task, file.name, file.mode}
 		cmd := exec.Command("bash", argv...)
 		cmd.Stdin = strings.NewReader(file.content)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("installing %s: %v\n%s", file.name, err, out)
 		}
+	}
+}
+
+// TestCredentialIsPerTask covers two runs sharing one guest: each task's helper has to
+// answer with that task's token, and forgetting one run must not take the other's away.
+func TestCredentialIsPerTask(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the credential helper has nothing to talk to")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	const second = "ghs_second_task_token"
+	installGuestCredential(t, "task-a")
+	installGuestToken(t, "task-b", second)
+
+	answer := func(task string) string {
+		cmd := exec.Command(gitBin, "-c", "credential.helper="+filepath.Join(home, ".crew", task, "credential.sh"), "credential", "fill")
+		cmd.Stdin = strings.NewReader("protocol=https\nhost=github.com\n\n")
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("git credential fill for %s failed: %v", task, err)
+		}
+		return string(out)
+	}
+	if got := answer("task-a"); !strings.Contains(got, "password="+testToken) {
+		t.Fatalf("task-a's helper answered %q", got)
+	}
+	if got := answer("task-b"); !strings.Contains(got, "password="+second) {
+		t.Fatalf("task-b's helper answered %q", got)
+	}
+
+	if out, err := bashScriptErr(t, forgetScript, "task-a"); err != nil {
+		t.Fatalf("forgetScript failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".crew", "task-a")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("task-a's credential directory outlived its run: %v", err)
+	}
+	if got := answer("task-b"); !strings.Contains(got, "password="+second) {
+		t.Fatalf("forgetting task-a took task-b's token: %q", got)
 	}
 }
 

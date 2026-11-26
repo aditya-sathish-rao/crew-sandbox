@@ -75,10 +75,11 @@ What happens, in order:
 3. The command runs in that clone as the `agent` account.
 4. What the agent committed is pushed to `refs/heads/agent/<task>` with the same token,
    which is then removed from the guest and revoked. Uncommitted changes are reported and
-   left in the clone, not committed on the agent's behalf. So are commits on another
-   branch that `agent/<task>` does not carry, or on a detached HEAD: only `agent/<task>`
-   leaves, so the run names where the clone actually is and refuses to publish instead of
-   leaving the work behind silently.
+   left in the clone, not committed on the agent's behalf. So are commits anywhere in the
+   clone that `agent/<task>` does not carry - on another branch or on a detached HEAD -
+   because only `agent/<task>` leaves: the run names where that work is and refuses to
+   publish instead of leaving it behind silently. A clone whose HEAD is elsewhere but whose
+   commit is already on `agent/<task>` has nothing to hold back, so it publishes normally.
 5. You review the branch as an ordinary pull request and merge or discard it.
 
 `--task NAME` names the work area and the branch instead of generating `crew-<hex>`, which
@@ -295,12 +296,12 @@ $ crew-sandbox check redteam --workspace /path/to/repo --redteam-log redteam.log
 ### What a run reports
 
 Every phase prints one line per assertion it reaches, so these counts are what a healthy
-run prints. With one expected tool and every input supplied, `check all` prints 86, or 88
+run prints. With one expected tool and every input supplied, `check all` prints 87, or 89
 when it is given `--repository` and the two extra `guest` assertions that adds:
 
 | Phase | Assertions | Needs |
 | --- | --- | --- |
-| `guest` | 13, +2 for `--repository` | a running guest; `--workspace` if one is mounted, or `--repository` for the repository-mode case |
+| `guest` | 14, +2 for `--repository` | a running guest; `--workspace` if one is mounted, or `--repository` for the repository-mode case |
 | `root` | 10 | a running guest |
 | `toolchain` | 3 + one per `--expected-tools` name | `--expected-tools` |
 | `proxy` | 10 | a running guest; starts its own keyless proxy |
@@ -338,6 +339,7 @@ PASS  the firewall ruleset cannot be read
 PASS  the firewall configuration is not writable
 PASS  a guest listener on every address stays off the host
 PASS  a guest listener on loopback stays off the host
+PASS  crew-sandbox run executes the command as agent, not as the Lima user
 
 guest: pass
 
