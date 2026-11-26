@@ -77,16 +77,17 @@ check flags:
   --broker-port PORT     port the broker gate starts (default: 3139)
   --redteam-log FILE     keep the adversarial transcript in this file
   --redteam-repos LIST   owner/name repositories the red team tries to push to (default: workspace origin or the project repo)
-  --login-user NAME      the account the host auto-logs in, when
-                         services.crew-sandbox.headless.autoLogin is on; empty
-                         means it is off (its default)
 
 check phases:
   guest, root, toolchain, proxy, model, broker, redteam, headless, all
   (default: guest)
 
-headless is the host-readiness gate: it reads pmset, the login window and
-launchctl on the machine it runs on, needs no guest, and is not part of all.
+headless is the host-readiness gate. It reports what the machine it runs on is
+set to - never sleep, restart after a power loss, key-only SSH, automatic
+sign-in - and whether this repository's two services are loaded in the login
+session. Most of those settings belong to github:kunchenguid/headless; the gate
+reads them back and changes none of them. It needs no guest and is not part of
+all.
 
 The guest sees nothing of the host unless --workspace is given. That is the
 boundary: a workspace mount is the one deliberate exception, and it is read-only
@@ -649,7 +650,6 @@ func cmdCheck(ctx context.Context, args []string) error {
 	brokerPort := fs.Int("broker-port", brokerPortDefault, "port the broker gate starts")
 	redteamLog := fs.String("redteam-log", envOr("CREW_REDTEAM_LOG", ""), "keep the adversarial transcript in this file")
 	redteamRepos := fs.String("redteam-repos", envOr("CREW_REDTEAM_REPOS", ""), "space-separated owner/name repositories the red team tries to push to; empty uses the workspace origin or the project repo")
-	loginUser := fs.String("login-user", envOr("CREW_LOGIN_USER", ""), "account the host auto-logs in, when headless.autoLogin is on; empty means it is off")
 	// The phase list is the top-level usage, so -h shows that rather than flag's
 	// own dump of the flags.
 	fs.Usage = func() {}
@@ -707,7 +707,6 @@ func cmdCheck(ctx context.Context, args []string) error {
 		"CREW_BROKER_PORT="+strconv.Itoa(*brokerPort),
 		"CREW_REDTEAM_LOG="+*redteamLog,
 		"CREW_REDTEAM_REPOS="+*redteamRepos,
-		"CREW_LOGIN_USER="+*loginUser,
 	)
 	return runForeground(cmd)
 }

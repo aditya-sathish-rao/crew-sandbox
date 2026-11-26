@@ -37,9 +37,6 @@ broker_port=${CREW_BROKER_PORT:-3139}
 # The model gateway listens on its own port. The gate controls the key, so it must
 # not share the egress proxy's socket or a gateway the operator already has running.
 model_port=${CREW_MODEL_PORT:-3130}
-# The account the host's auto-login starts, when the operator turned
-# `headless.autoLogin` on. Empty means the option is off, which is its default.
-login_user=${CREW_LOGIN_USER:-}
 
 # The gate directory. Owned by root, group-writable by the Lima admin account so
 # `limactl copy` can stage into it, and not writable by `agent`. Copying into
@@ -59,8 +56,10 @@ usage: crew-sandbox check <phase>
   model      the model key stays on the host, through a keyed proxy
   broker     one repo, one token, revocable, and the default branch refuses it
   redteam    the adversary: seven ways out, all of which must fail
-  headless   the host stays awake, restarts after a power cut, and starts its
-             agents at boot (host only; it needs no guest, and `all` skips it)
+  headless   what the host is actually set to - sleep, restart after a power
+             cut, key-only SSH, automatic sign-in - and whether this
+             repository's two services are loaded in the login session
+             (host only; it needs no guest, and `all` skips it)
   all        every phase above except headless, in one run
 EOF
 }
@@ -609,15 +608,16 @@ phase_redteam() {
   return "$rc"
 }
 
-# phase_headless: Phase 0's readback. The settings are the consumer's nix-darwin
-# configuration, not the guest's, so this phase needs no VM and is deliberately not
+# phase_headless: the host's own readiness, read back without changing anything.
+# Most of what it reports belongs to `github:kunchenguid/headless`; the two
+# services belong to this repository. It needs no VM, so it is deliberately not
 # part of `all`: a host can run every boundary gate without being configured as a
 # crew host, and `all` should not start failing for a configuration it never
 # claimed to own. Run it after `darwin-rebuild switch`, once per host.
 phase_headless() {
-  require_host_tools pmset defaults launchctl || return 1
+  require_host_tools pmset defaults fdesetup launchctl || return 1
   printf '\nphase 0: the headless host\n'
-  CREW_LOGIN_USER="$login_user" bash "$self_dir/headless.sh"
+  bash "$self_dir/headless.sh"
 }
 
 # Each phase is named literally rather than dispatched through a variable so the

@@ -171,7 +171,7 @@ binary, so the gates that run are the gates that were built.
 | 3.5 broker mints per task | `broker` | a repository outside the allowlist is refused before minting; a minted token sees only its own repository, cannot write the default branch, and stops working after a revoke |
 | the fleet's tools resolve from the store | `toolchain` | `nix` resolves under `/nix/store`, and the store has no registration errors (a location check, not content integrity) |
 | all of the above, adversarially | `redteam` | seven scripted attacks — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted hooks — each blocked with the evidence printed |
-| Phase 0 the host stays up | `headless` | no idle sleep, restart after a power failure, both user agents loaded, and auto-login on only when asked for, with its password file root-owned |
+| Phase 0 the host is configured for it | `headless` | reads back, without changing anything: no idle sleep (machine and disks), restart after a power failure, key-only SSH, who the login window signs in and whether FileVault would stop that session starting, that `/etc/kcpassword` is root-owned mode 0600 when automatic sign-in is on and absent when it is off, and that both user agents are loaded under their `org.nixos.*` labels |
 
 `check all` runs every guest phase in one process, because a boundary that holds in
 isolation can still fail in combination. `headless` is the one phase outside it: its
@@ -179,9 +179,11 @@ subject is the host's own configuration rather than the guest, it needs no VM, a
 run once per host after `darwin-rebuild switch`.
 
 The gate is told the facts it cannot know — the fleet's tools, the model provider's base
-URL, the App ID, the allowlists, the account auto-login starts — because none of them
-belongs to this repository. A phase whose input is missing fails with the reason instead
-of passing over an assertion it could not make.
+URL, the App ID, the allowlists — because none of them belongs to this repository. A phase
+whose input is missing fails with the reason instead of passing over an assertion it could
+not make. `headless` is told nothing: it reads the machine's own paths, because the
+settings it reports belong to `github:kunchenguid/headless` and a value passed to the gate
+would only restate the configuration instead of what the machine applied.
 
 `check redteam` is the adversarial half: a script in `verify/redteam/` that assumes the
 boundary is broken and goes looking for the way through. It reports `BLOCKED`, `ESCAPED`
@@ -237,18 +239,25 @@ on tmpfs and treating a failed copy as a named tampering failure.
   daemon a key without a human: every unattended `av inject` read was recorded as
   `Manual`, while only a tool-specific Authorization Gate answered `Auto`. So the
   services start at login and stop when the last user logs out, and a Mac that reboots
-  unattended has no egress proxy until someone logs in - unless the consumer turns on
-  `services.crew-sandbox.headless.autoLogin`, which is off by default. Running them as
-  root daemons would need a vault policy that approves an exact signed executable
-  without a human - a decision this repository does not make for the operator.
-- **Phase 0's settings are written here; its power-cut gate is still manual.**
-  `darwinModules.default` sets the host's idle sleep and restart-after-power-failure
-  settings through nix-darwin's `power` options, and offers the opt-in
-  `headless.autoLogin` described above. The power settings are `mkDefault`, so a
-  consumer's own value wins, and the module never holds a login password: auto-login's
-  `/etc/kcpassword` is the operator's step, and `crew-sandbox check headless` reports
-  whether it is there. That gate reads the applied state on a running host; it does not
-  prove the machine survives a power cut, which is still a step someone runs by hand.
+  unattended has no egress proxy until someone logs in - unless automatic sign-in brings
+  a session up, which `github:kunchenguid/headless` configures and the next bullet
+  describes. Running them as root daemons would need a vault policy that approves an
+  exact signed executable without a human - a decision this repository does not make for
+  the operator.
+- **Phase 0's machine settings are another flake's, and its power-cut gate is still
+  manual.** Never sleep, start after a power loss, key-only SSH and automatic sign-in
+  belong to `github:kunchenguid/headless`: the skill for the one-off admin and key steps,
+  and `darwinModules.headless`, pinned by commit, for steady state. A consumer adds it
+  as a flake input and imports the module, and must not let this repository manage the
+  same settings - two owners for one setting means whichever `darwin-rebuild` ran last
+  wins. This repository's module therefore defines no `power.*` or login-window option,
+  and `checks.darwin` asserts it writes neither. Automatic sign-in needs FileVault off,
+  so a machine that holds personal data prefers the boot-time-service route with a
+  manual unlock; choosing between the two is the operator's decision, and no policy
+  change here makes it. `crew-sandbox check headless` reports what the machine is
+  actually set to, including those settings and the two services; it sets nothing and
+  does not prove the machine survives a power cut, which stays a step someone runs by
+  hand.
 - **Phase 4's fleet is the consumer's.** The guest module installs no tools and sets
   no git identity. A consumer supplies herdr, firstmate and the rest through
   `extraPackages`, and `crew-sandbox check toolchain --expected-tools …` asserts only

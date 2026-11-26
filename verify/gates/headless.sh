@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# The headless host: the readback half of Phase 0. It asserts what the machine
-# applied, not what the configuration meant to apply it, so a hand edit or a
-# consumer's override is caught here rather than at the next unattended reboot.
+# The host-readiness gate: what this machine is actually set to.
 #
-# It runs on the host, needs no guest and no secret, and does not cut anything
-# over. The power cut itself stays a manual step: `docs/darwin-module.md` has it.
+# The machine's own settings - never sleep, start after a power loss, key-only
+# SSH, automatic sign-in - belong to `github:kunchenguid/headless` and its
+# `darwinModules.headless`, not to this repository. This is the readback half of
+# that split: it sets none of them, needs no root and no secret, and reads only
+# the paths macOS itself uses, so it reports on this machine rather than on a
+# stand-in one and cannot disagree with what the next boot will do.
 #
-# `pmset` and `defaults` are the applied state. A `nix-darwin` rebuild prints what
-# it is about to do; this reads what the machine is currently doing.
+# The two crew-sandbox services are this repository's own: a login session that
+# did not load them has no egress proxy and no token broker, whatever the rest of
+# the machine is set to.
+#
+# It needs no guest, so it is not part of `check all`: run it after each
+# `darwin-rebuild switch`. It does not cut the power and cannot show that the
+# machine survives that; the power-cut test stays a step someone runs by hand.
 set -uo pipefail
 
 fail=0
@@ -18,23 +25,29 @@ flunk() {
   fail=1
 }
 
-# The tools are the applied state; without them every assertion below would fail
-# for the same wrong reason. The driver checks this too, so a direct run says the
-# same thing rather than reporting six broken settings.
-for tool in pmset defaults launchctl; do
+# The paths macOS reads. They are constants, not settings: a gate that could be
+# pointed somewhere else would report on whatever it was pointed at.
+loginwindow=/Library/Preferences/com.apple.loginwindow
+kcpassword=/etc/kcpassword
+sshd_config=/etc/ssh/sshd_config
+
+# nix-darwin's `launchd.labelPrefix`, which this repository's module does not
+# override, so these are the labels launchd holds the two agents under. The bare
+# attrset name is not the label, and `launchctl print` for it reports nothing.
+label_prefix=org.nixos
+
+# Without these there is nothing to read, and every assertion below would fail for
+# the same wrong reason. The driver checks this too, so a direct run says the same
+# thing rather than reporting eight broken settings.
+for tool in pmset defaults fdesetup launchctl; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "headless: $tool is not on PATH; this gate runs on macOS and reads its applied state." >&2
     exit 1
   fi
 done
 
-# The account `services.crew-sandbox.headless.autoLogin` starts in the login
-# window. Empty means the option is off, which is its default.
-login_user=${CREW_LOGIN_USER:-}
-# Overridable so the gate's own branches can be exercised without root; the real
-# path is the one macOS reads.
-kcpassword=${CREW_KCPASSWORD:-/etc/kcpassword}
-loginwindow=/Library/Preferences/com.apple.loginwindow
+echo "headless: reporting the machine's own settings, which github:kunchenguid/headless owns;"
+echo "headless: this gate changes none of them."
 
 # pmset_values <key>: every value the applied power configuration has for <key>,
 # as "<source>:<value>". `pmset -g custom` holds the per-source settings and
@@ -70,6 +83,42 @@ file_owner() {
   stat -c '%U' "$1" 2>/dev/null || stat -f '%Su' "$1" 2>/dev/null || echo unreadable
 }
 
+# sshd_lines: the configuration lines sshd would read, in the order it reads them.
+# sshd keeps the first value it finds for a keyword and ignores later ones, and
+# macOS pulls `/etc/ssh/sshd_config.d/*` in at an `Include` line, so a drop-in
+# counts where that line sits rather than at the end. Expanding the Include in
+# place is what makes a `no` in a drop-in the effective value.
+sshd_lines() {
+  local line pattern file
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*Include[[:space:]]+(.+)$ ]]; then
+      # shellcheck disable=SC2086  # the patterns are sshd's own globs, expanded here
+      for pattern in ${BASH_REMATCH[1]}; do
+        # shellcheck disable=SC2086
+        for file in $pattern; do
+          [[ -f "$file" ]] && sed -e 's/#.*//' "$file"
+        done
+      done
+    else
+      printf '%s\n' "$line"
+    fi
+  done < "$sshd_config"
+}
+
+# sshd_settings holds the first value of every keyword, so each lookup is a read of
+# what the daemon would apply rather than a grep of one file. Everything from the
+# first `Match` on is conditional on the client, not a global value, so it is not
+# what a password login from the network would meet.
+sshd_settings=$(sshd_lines | awk '
+  { key = tolower($1) }
+  key == "match" { in_match = 1 }
+  !in_match && $2 != "" && !(key in seen) { seen[key] = 1; print key " " $2 }
+')
+
+sshd_value() {
+  printf '%s\n' "$sshd_settings" | awk -v key="$1" '$1 == key { print $2; exit }'
+}
+
 idle=$(pmset_values sleep)
 if [[ -z "$idle" ]]; then
   flunk "the host never sleeps on an idle timer (pmset named no sleep setting to read)"
@@ -90,39 +139,53 @@ fi
 
 restart=$(pmset_values autorestart)
 if [[ -z "$restart" ]]; then
-  flunk "the host restarts after a power failure (no autorestart setting is applied)"
+  flunk "the host restarts after a power failure (pmset reports no autorestart setting on this Mac)"
 elif all_values_are "$restart" 1; then
   pass "the host restarts after a power failure"
 else
   flunk "the host restarts after a power failure (autorestart is off)"
 fi
 
+# OpenSSH's built-in default for both keywords is "yes", so a configuration that
+# names neither is a machine that still accepts a password.
+password_auth=$(sshd_value passwordauthentication)
+password_auth=${password_auth:-yes}
+kbd_auth=$(sshd_value kbdinteractiveauthentication)
+kbd_auth=${kbd_auth:-yes}
+if [[ "$password_auth" == "no" && "$kbd_auth" == "no" ]]; then
+  pass "SSH takes public keys only (no password or keyboard-interactive sign-in)"
+else
+  flunk "SSH takes public keys only (PasswordAuthentication is '${password_auth}', KbdInteractiveAuthentication is '${kbd_auth}')"
+fi
+
+# Automatic sign-in, and the two things that decide whether it can actually start
+# a session: the file macOS reads for the password, and FileVault, which locks the
+# disk before any login so a stored password buys nothing.
 auto_login=$(defaults read "$loginwindow" autoLoginUser 2>/dev/null || true)
-if [[ -n "$login_user" ]]; then
-  if [[ "$auto_login" == "$login_user" ]]; then
-    pass "the login window starts $login_user at boot"
+filevault=$(fdesetup isactive 2>/dev/null || true)
+if [[ -n "$auto_login" ]]; then
+  if [[ "$filevault" == "true" ]]; then
+    flunk "the login window signs in '$auto_login' at boot (FileVault is on, so the disk is locked and no session starts until someone unlocks it)"
   else
-    flunk "the login window starts $login_user at boot (autoLoginUser is '${auto_login:-unset}')"
+    pass "the login window signs in '$auto_login' at boot"
   fi
-  # macOS will not start the session without this file, and the module never
-  # writes it: doing so would put a password, however obfuscated, in the store.
-  # Root-owned 0600 is also the only safe mode for it - the obfuscation is
-  # trivially reversible, so a readable copy is a readable password.
+  # Obfuscated is not encrypted, so a readable copy of this file is a readable
+  # password; root-owned mode 0600 is the only mode that is not a credential leak.
   if [[ -f "$kcpassword" ]]; then
     mode=$(file_mode "$kcpassword")
     owner=$(file_owner "$kcpassword")
     if [[ "$mode" == 600 && "$owner" == root ]]; then
-      pass "the login password file $kcpassword is root-owned and mode 0600"
+      pass "the stored login password is root-owned and mode 0600"
     else
-      flunk "the login password file $kcpassword must be root-owned mode 0600 (it is ${owner}:${mode})"
+      flunk "the stored login password must be root-owned mode 0600 (it is ${owner}:${mode})"
     fi
   else
-    flunk "the login password file $kcpassword is missing, so the login session cannot start"
+    flunk "automatic sign-in is set but no login password is stored, so the session cannot start"
   fi
-elif [[ -z "$auto_login" ]]; then
-  pass "auto-login is off, so the services start when a person logs in"
+elif [[ -e "$kcpassword" ]]; then
+  flunk "automatic sign-in is off but a stored login password is still on disk"
 else
-  flunk "the login window auto-logs in '$auto_login' but headless.autoLogin is off (pass --login-user '$auto_login' if it should be on)"
+  pass "automatic sign-in is off, so the services start when a person logs in"
 fi
 
 uid=$(id -u)
@@ -137,8 +200,9 @@ fi
 for entry in \
   "crew-sandbox-proxy:the egress proxy is loaded in the login session" \
   "crew-sandbox-broker:the token broker is loaded in the login session"; do
-  label=${entry%%:*}
+  name=${entry%%:*}
   assertion=${entry#*:}
+  label=${label_prefix}.${name}
   if launchctl print "gui/${uid}/${label}" >/dev/null 2>&1; then
     pass "$assertion"
   else

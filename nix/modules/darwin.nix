@@ -25,25 +25,22 @@
 # that reboots unattended has no egress proxy until someone logs in. That is
 # cheaper than a daemon holding a key nobody approved.
 #
-# ## The headless host
+# ## The machine's own settings are another flake's business
 #
-# `headless` covers the other half of an unattended reboot - the part that is
-# about the machine rather than about the agents. It sets the power settings from
-# the plan's Phase 0 (never sleep on an idle timer, restart after a power
-# failure) and, off by default, an auto-login that brings the operator's session
-# up at boot so the two user agents start without a person.
+# Making the host survive an unattended reboot - never sleep, start after a power
+# loss, key-only SSH, automatic sign-in - belongs to `github:kunchenguid/headless`:
+# its skill for the one-off admin and key steps, and its `darwinModules.headless`
+# for steady state. This module writes none of those settings, and deliberately
+# does not offer an option that would let a consumer set them through it. Two
+# owners for one setting means whichever `darwin-rebuild` ran last wins, so exactly
+# one flake names each value; `checks.darwin` asserts this one names none.
 #
-# Auto-login is off because it trades a login password for unattended boot, and
-# the alternative shape - root daemons approved by the vault - is the operator's
-# decision, not this module's. macOS also needs a step no Nix configuration can
-# take: the password has to exist in `/etc/kcpassword`, obfuscated but not
-# encrypted. This module never writes that file and never holds the password.
-# `docs/darwin-module.md` has the operator's steps, and
-# `crew-sandbox check headless` reports whether they are done.
+# `crew-sandbox check headless` reads the machine back and reports those settings
+# alongside the two services, so a host that was configured differently is visible
+# instead of assumed. `docs/darwin-module.md` has the consumer's side.
 #
 # `system.primaryUser` must be set in the consuming configuration: nix-darwin
-# requires it for `launchd.user.agents`, it is the user the agents run as, and it
-# is the account auto-login starts.
+# requires it for `launchd.user.agents`, and it is the user the agents run as.
 {
   config,
   lib,
@@ -154,52 +151,6 @@ in
         Placed on the services' `PATH`. The proxy and the broker are both Node
         scripts, and the proxy reaches the guest through `limactl`.
       '';
-    };
-
-    # Phase 0 of the migration plan, as configuration rather than a checklist.
-    # These are host-wide settings the module states as defaults: a consumer that
-    # already manages `power.*` keeps its own value rather than colliding with
-    # this module, and `crew-sandbox check headless` reports what the machine
-    # actually applied, so an override that undoes the guarantee is visible
-    # instead of silent.
-    headless = {
-      stayAwake = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = ''
-          Never sleep on an idle timer. A host that sleeps stops answering and
-          its guest loses the egress proxy. Applied through nix-darwin's
-          `power.sleep` options, which run `systemsetup` at activation.
-        '';
-      };
-
-      restartAfterPowerFailure = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = ''
-          Restart the host after a power failure. Phase 0's gate is to cut the
-          power and come back to a working machine, so the machine has to come
-          back on its own. Applied through nix-darwin's
-          `power.restartAfterPowerFailure`.
-        '';
-      };
-
-      autoLogin = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = ''
-          Start `system.primaryUser`'s login session at boot, so the two launchd
-          user agents start without a person logging in. Off by default: it
-          trades a login password for unattended boot, and the alternative -
-          running the services as root daemons with vault approval - is not
-          decided.
-
-          This sets `system.defaults.loginwindow.autoLoginUser` only. macOS also
-          needs the password in `/etc/kcpassword`, which no Nix configuration
-          can write without putting a password in the store; the operator does
-          that step by hand and `crew-sandbox check headless` reports it.
-        '';
-      };
     };
 
     logDirectory = lib.mkOption {
@@ -342,33 +293,10 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    # Phase 0's power settings. The `power.*` options exist in the pinned
-    # nix-darwin, so there is no `pmset` activation script here: nix-darwin writes
-    # `systemsetup -setComputerSleep`, `-setHardDiskSleep` and
-    # `-setRestartPowerFailure` into its own activation. `mkDefault` leaves a
-    # consumer's explicit value in charge; `check headless` reads the applied
-    # state, so a host that was told to sleep is reported, not assumed.
-    power = {
-      sleep = lib.mkIf cfg.headless.stayAwake {
-        computer = lib.mkDefault "never";
-        harddisk = lib.mkDefault "never";
-      };
-      restartAfterPowerFailure = lib.mkIf cfg.headless.restartAfterPowerFailure (lib.mkDefault true);
-    };
-
-    # The login window, not the whole session: `autoLoginUser` is the setting
-    # macOS reads at boot, and the password file beside it stays the operator's.
-    system.defaults.loginwindow.autoLoginUser = lib.mkIf cfg.headless.autoLogin config.system.primaryUser;
-
-    assertions = [
-      {
-        assertion = !cfg.headless.autoLogin || config.system.primaryUser != null;
-        message = ''
-          services.crew-sandbox.headless.autoLogin needs system.primaryUser: it
-          is the account the login session starts as.
-        '';
-      }
-    ];
+    # No `power.*`, no `system.defaults.loginwindow.autoLoginUser` and no sshd
+    # authentication settings: `github:kunchenguid/headless` owns those, and a
+    # second definition here would silently win or silently lose depending on
+    # which rebuild ran last.
 
     # launchd creates the log file but not the directory above it, and a job whose
     # StandardOutPath parent is missing fails to spawn with no useful error. The

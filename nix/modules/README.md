@@ -41,6 +41,22 @@ The cost is stated rather than hidden: the services start at login, so a Mac tha
 unattended has no egress proxy until someone logs in. That is cheaper than a daemon
 holding a key nobody approved.
 
+### The machine's own settings belong to another flake
+
+Never sleep, start after a power loss, key-only SSH and automatic sign-in are not here.
+They belong to [`github:kunchenguid/headless`](https://github.com/kunchenguid/headless):
+the skill for the one-off admin and key steps, and `darwinModules.headless` for steady
+state. A consumer adds that flake input, pins it by commit, and imports the module
+beside this one; see [`../../docs/darwin-module.md`](../../docs/darwin-module.md) for the
+config snippet and the FileVault tradeoff.
+
+Two owners for one setting is the failure: whichever `darwin-rebuild` ran last wins, so
+the machine is configured one way and read back another. This module therefore defines
+no `power.*` option and writes no `system.defaults.loginwindow.autoLoginUser`, and
+`checks.darwin` asserts an evaluated host carries neither. `crew-sandbox check headless`
+reports what the machine is actually set to, including those settings, so a host
+configured differently is visible instead of assumed.
+
 ### What the check proves
 
 `checks.darwin` evaluates a real `darwinSystem` with the module enabled and asserts on
@@ -48,9 +64,12 @@ what launchd would actually be given, because a misspelled option or a bad
 `ProgramArguments` type stays invisible until someone runs `darwin-rebuild`:
 
 - a user agent is registered, and no `crew-sandbox` launch daemon is
+- the agents carry nix-darwin's `launchd.labelPrefix`, which is the label
+  `crew-sandbox check headless` asks launchd for
 - `RunAtLoad`, and `KeepAlive.SuccessfulExit = false` (restart on failure only)
 - the provider and the key's Secret Name reach the proxy as flags, not baked in
 - the App ID and port reach the broker, on its own listener
 - the log directory is created at activation, since launchd will not create it
+- the host's own `power.*` and login-window settings are left to the headless module
 - a disabled module registers no agent, and an enabled broker with no App ID warns
   instead of starting a broker that can mint nothing

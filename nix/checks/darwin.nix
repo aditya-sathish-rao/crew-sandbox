@@ -17,16 +17,12 @@ let
   # CI job still type-checks it rather than silently skipping the check.
   darwinPkgs = nixpkgs.legacyPackages.aarch64-darwin;
 
-  # `hostExtra` is an extra module for the consumer's own nix-darwin settings,
-  # which is how the assertions below prove the module states a default instead of
-  # overwriting the machine's owner.
-  mkHostWith =
-    hostExtra: extra:
+  mkHost =
+    extra:
     nix-darwin.lib.darwinSystem {
       system = "aarch64-darwin";
       modules = [
         ../modules/darwin.nix
-        hostExtra
         {
           # nix-darwin requires this for `launchd.user.agents`, and the agents run
           # as this user. A consuming configuration sets it to the operator.
@@ -41,12 +37,6 @@ let
         }
       ];
     };
-
-  mkHost = mkHostWith { };
-
-  # A host whose owner already sets a power value. The module must not collide
-  # with that definition, and must not silently win: its `mkDefault` loses.
-  consumerPower = mkHostWith { power.sleep.computer = 15; } { };
 
   # Every setting named, so the assertion covers the flags rather than the
   # defaults alone.
@@ -72,32 +62,13 @@ let
     enable = false;
   };
 
-  # The opt-in half: auto-login on, and the two power settings turned off.
-  autoLogin = mkHost {
-    headless.autoLogin = true;
-  };
-
-  noHeadless = mkHost {
-    headless = {
-      stayAwake = false;
-      restartAfterPowerFailure = false;
-    };
-  };
-
-  # The one way the module could go quiet: auto-login on with no account to start.
-  # `mkForce` because the base module in `mkHostWith` names the primary user.
-  noPrimaryUser = mkHostWith { system.primaryUser = lib.mkForce null; } {
-    headless.autoLogin = true;
-  };
-
   inherit (full) config;
 
-  # nix-darwin applies the power settings through its own activation script, so
-  # the assertion is on the command that would run, not only on the option value.
-  powerScript = config.system.activationScripts.power.text;
-  # `system.defaults.loginwindow.*` lands in the `defaults` activation script, so
-  # the auto-login write is asserted where nix-darwin would actually run it.
-  loginScript = autoLogin.config.system.activationScripts.defaults.text;
+  # The label launchd and the readiness gate both use. nix-darwin prefixes every
+  # service with `launchd.labelPrefix`, so the bare name is not the label and a
+  # `launchctl print` for it would say the service is not loaded.
+  proxyLabel = proxy.Label;
+  brokerLabel = broker.Label;
 
   # The plist is generated from `serviceConfig`, which is what launchd reads.
   proxy = config.launchd.user.agents.crew-sandbox-proxy.serviceConfig;
@@ -167,53 +138,25 @@ let
     "the log directory is created at activation" =
       lib.hasInfix cfgLogDir config.system.activationScripts.crew-sandbox-logdir.text;
 
-    # Phase 0's power settings. The pinned nix-darwin has options for both, so
-    # nothing here runs `pmset` by hand; the assertion reaches the activation text
-    # because that, not the option value, is what `systemsetup` is given.
-    # nix-darwin wraps the long `systemsetup` line in a line continuation, so the
-    # command and its value are asserted separately rather than as one string.
-    "the host is told never to sleep" =
-      config.power.sleep.computer == "never"
-      && config.power.sleep.harddisk == "never"
-      && lib.hasInfix "-setComputerSleep" powerScript
-      && lib.hasInfix "-setHardDiskSleep" powerScript
-      && lib.hasInfix "'never'" powerScript;
-    "the host is told to restart after a power failure" =
-      config.power.restartAfterPowerFailure == true
-      && lib.hasInfix "-setRestartPowerFailure" powerScript
-      && lib.hasInfix "'on'" powerScript;
+    # The label, not the bare name: nix-darwin writes `org.nixos.<name>` (from
+    # `launchd.labelPrefix`) and that is what `crew-sandbox check headless` asks
+    # launchd for. A name that drifted apart from the gate would make a configured
+    # host read as unloaded.
+    "the proxy carries nix-darwin's label prefix" = proxyLabel == "org.nixos.crew-sandbox-proxy";
+    "the broker carries nix-darwin's label prefix" = brokerLabel == "org.nixos.crew-sandbox-broker";
 
-    # A machine's owner wins: `mkDefault` means the module does not fight an
-    # existing definition, and `check headless` reports a host that was told to
-    # sleep rather than assuming the module's value applied.
-    "a consumer's own power setting is not overwritten" =
-      consumerPower.config.power.sleep.computer == 15
-      && lib.hasInfix "-setComputerSleep" consumerPower.config.system.activationScripts.power.text
-      && lib.hasInfix "'15'" consumerPower.config.system.activationScripts.power.text;
-    "either power setting can be turned off" =
-      noHeadless.config.power.sleep.computer == null
-      && noHeadless.config.power.restartAfterPowerFailure == null;
-
-    # Auto-login is opt-in, and opt-in only writes the login-window key. The
-    # password file is the operator's, so no password can reach the store.
-    "auto-login is off by default" = config.system.defaults.loginwindow.autoLoginUser == null;
-    "auto-login without a primary user is refused" = lib.any (
-      a: lib.hasInfix "headless.autoLogin needs system.primaryUser" a.message
-    ) (lib.filter (a: !a.assertion) noPrimaryUser.config.assertions);
-    "auto-login names the primary user when it is on" =
-      autoLogin.config.system.defaults.loginwindow.autoLoginUser == "operator"
-      && lib.hasInfix "autoLoginUser" loginScript
-      && lib.hasInfix "operator" loginScript;
-    "auto-login writes no password" = !lib.hasInfix "kcpassword" loginScript;
+    # The headless settings belong to `github:kunchenguid/headless`, so this
+    # module must name none of them: never sleep, restart after a power failure,
+    # automatic sign-in. Two owners for one setting is the failure this asserts
+    # against, and `crew-sandbox check headless` reports what the machine applied.
+    "the module sets no power settings" =
+      config.power.sleep.computer == null
+      && config.power.sleep.harddisk == null
+      && config.power.restartAfterPowerFailure == null;
+    "the module sets no automatic sign-in" = config.system.defaults.loginwindow.autoLoginUser == null;
 
     # Disabling the module leaves launchd untouched.
     "a disabled module registers no agent" = disabled.config.launchd.user.agents == { };
-
-    # A disabled module sets nothing of the host's own power configuration either.
-    "a disabled module leaves the power settings alone" =
-      disabled.config.power.sleep.computer == null
-      && disabled.config.power.restartAfterPowerFailure == null
-      && disabled.config.system.defaults.loginwindow.autoLoginUser == null;
 
     # An enabled broker with no App ID must warn rather than start a broker that
     # can mint nothing.

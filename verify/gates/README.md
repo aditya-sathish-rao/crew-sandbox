@@ -16,7 +16,7 @@ observe. The rest are the assertions.
 | `proxy` | `proxy.sh` | `agent` in the guest | the allowlist names hosts; SNI and `Host` cannot be retargeted |
 | `model` | `model.sh` | `agent` in the guest | no credential in the guest; the gateway holds the key |
 | `broker` | `broker.sh` | the host | a token is minted per task, sees one repository, and is refused the default branch |
-| `headless` | `headless.sh` | the host | it never sleeps on an idle timer, restarts after a power failure, and its two agents are loaded; auto-login is on only when asked for, with its password file in place |
+| `headless` | `headless.sh` | the host | what the machine is set to: no idle sleep, restart after a power failure, key-only SSH, automatic sign-in with FileVault and its stored password, and both agents loaded under their `org.nixos.*` labels |
 
 The gate is told what it cannot know. None of this is a property of this repository, so
 `crew-sandbox check` takes it as flags:
@@ -29,7 +29,6 @@ The gate is told what it cannot know. None of this is a property of this reposit
 | the GitHub App ID | `--app-id ID` | `broker` |
 | a repository the App is installed on (not the one being minted) | `--other-repo OWNER/NAME` | `broker` |
 | the allowlists | `--egress-allow FILE`, `--repos-allow FILE` | `proxy`, `model`, `broker` |
-| the account auto-login starts, when it is on | `--login-user NAME` | `headless` |
 
 A phase whose input is missing fails with the reason rather than passing over an
 assertion it could not make. `broker-ruleset.json` is the ruleset the broker gate
@@ -38,6 +37,13 @@ expects on the default branch; it is applied by hand, once per repository.
 `headless` is the one gate whose subject is the host rather than the guest, so it needs no
 VM and is not part of `check all`: a host can run every boundary gate without being
 configured as a crew host. Run it after each `darwin-rebuild switch`.
+
+It takes no input and changes nothing: it reads the paths macOS itself uses, so it reports
+on this machine rather than on a stand-in one. Most of what it reports - sleep, restart
+after a power cut, key-only SSH, automatic sign-in - is applied by
+`github:kunchenguid/headless`, not here; the two `org.nixos.crew-sandbox-*` agents are this
+repository's. It reports what the machine is set to, not that the machine survives a power
+cut, which stays the operator's test.
 
 The adversarial run is `crew-sandbox check redteam`, which stages
 [`../redteam/redteam.sh`](../redteam/redteam.sh) instead of a gate. It is a scenario
