@@ -623,6 +623,23 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 	if report := bashScript(t, unpublishedScript, work, "task-1"); strings.TrimSpace(report) != "" {
 		t.Fatalf("a side branch merged into agent/task-1 was reported as unpublished: %q", report)
 	}
+
+	// A commit origin already has is not work the run would drop. The agent detaching at
+	// origin's advanced main while the merged work is still only on the task branch must
+	// publish it rather than refuse because HEAD is somewhere else.
+	if err := os.WriteFile(filepath.Join(seed, "later.txt"), []byte("later\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "later.txt")
+	gitIn(t, gitBin, seed, "-c", "user.name=seed", "-c", "user.email=seed@example.com", "commit", "--quiet", "-m", "later")
+	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
+	gitIn(t, gitBin, work, "fetch", "--quiet", "origin")
+	gitIn(t, gitBin, work, "checkout", "--quiet", "--detach", "origin/main")
+	if report := strings.TrimSpace(bashScript(t, unpublishedScript, work, "task-1")); report != "" {
+		t.Fatalf("a detached HEAD on a commit origin already has was reported as %q", report)
+	}
+	gitIn(t, gitBin, work, "switch", "--quiet", "agent/task-1")
+
 	if pending := bashScript(t, pendingScript, work, "task-1"); strings.TrimSpace(pending) != "1" {
 		t.Fatalf("pending count after merging fix = %q, want 1", pending)
 	}
@@ -718,6 +735,19 @@ func TestPrepareCloneKeepsTheBranchOnOrigin(t *testing.T) {
 	}
 	if got := strings.TrimSpace(gitIn(t, gitBin, origin, "rev-parse", "refs/heads/agent/task-1")); got != pushed {
 		t.Fatalf("origin's agent/task-1 moved from %s to %s", pushed, got)
+	}
+
+	// A task id names one work area as well as one branch: reusing it for another
+	// repository must refuse before the command runs, not work in the wrong clone under
+	// a token minted for a different repository. The insteadOf makes the wrong clone
+	// reachable, so a prepare step that skips the check would succeed here.
+	gitIn(t, gitBin, "", "config", "--global", "--add", "url."+origin+".insteadOf", "https://github.com/acme/other.git")
+	out, err = bashScriptErr(t, prepareScript, "acme/other", "task-2")
+	if err == nil {
+		t.Fatalf("prepareScript reused a clone of acme/widget for acme/other: %s", out)
+	}
+	if !strings.Contains(out, "acme/widget") || !strings.Contains(out, "acme/other") {
+		t.Fatalf("the refusal does not name the clone's repository and the requested one: %s", out)
 	}
 }
 

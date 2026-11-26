@@ -101,19 +101,20 @@ The task id is validated (`[A-Za-z0-9._-]{1,128}`, no `..`, not ending in a dot 
 `.lock`), so it can be used directly as a ref component and a directory name.
 
 `--task NAME` reuses the work area an earlier run of the same task left behind: the
-prepare step fetches into the existing clone and switches back to `agent/<task>`.
-Pushing force-replaces that one ref, because a re-run of a task should replace its
-own branch rather than fail on a non-fast-forward; the token still cannot touch the
-default branch.
+prepare step fetches into the existing clone and switches back to `agent/<task>`. A task
+id names one work area as well as one branch, so a clone that is of a different
+repository is refused rather than worked in under a token minted for another. Pushing
+force-replaces that one ref, because a re-run of a task should replace its own branch
+rather than fail on a non-fast-forward; the token still cannot touch the default branch.
 
 Two situations stop the run instead of guessing, because only `agent/<task>` leaves
 the guest. If the clone holds commits on another branch, or on a detached HEAD, that
-`agent/<task>` does not carry, the run names where that work is and refuses to
-publish. Where HEAD happens to sit is not the test: a HEAD whose commit is already on
-`agent/<task>` has nothing to hold back. And if a clone does not hold `agent/<task>`
-while origin already does, the prepare step refuses rather than create the branch from
-the default branch and force-replace what was pushed: reuse the clone that holds it, or
-run with a new task id.
+neither `agent/<task>` nor origin already has, the run names where that work is and
+refuses to publish. Where HEAD happens to sit is not the test: a HEAD whose commit is
+already on `agent/<task>` or on origin has nothing to hold back. And if a clone does not
+hold `agent/<task>` while origin already does, the prepare step refuses rather than
+create the branch from the default branch and force-replace what was pushed: reuse the
+clone that holds it, or run with a new task id.
 
 ## Resolved decisions
 

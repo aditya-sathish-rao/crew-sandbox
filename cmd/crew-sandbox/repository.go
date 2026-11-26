@@ -362,6 +362,11 @@ helper="$HOME/.crew/$task/credential.sh"
 branch="agent/$task"
 mkdir -p "$HOME/work"
 if [ -d "$work/.git" ]; then
+  url=$(git -C "$work" config --get remote.origin.url || true)
+  if [ "$url" != "https://github.com/$repo.git" ]; then
+    printf 'the clone in %s is of %s, not %s: a task id names one work area and one branch, so run %s with a new task id\n' "$work" "${url:-no repository}" "$repo" "$repo" >&2
+    exit 1
+  fi
   git -C "$work" -c credential.helper="$helper" fetch --prune --quiet origin
 else
   git -c credential.helper="$helper" clone --quiet "https://github.com/$repo.git" "$work"
@@ -381,9 +386,10 @@ printf 'crew-work-path=%s\n' "$work"
 // statusScript lists what the clone holds that no commit does. $1 is the work area.
 const statusScript = `git -C "$1" status --porcelain`
 
-// unpublishedScript names the committed work in the clone that agent/<task> would not
-// carry: HEAD when it holds commits the task branch does not, and any other local branch
-// holding commits the task branch does not have. $1 is the work area and $2 the task id.
+// unpublishedScript names the committed work in the clone that neither origin nor
+// agent/<task> would carry: HEAD and any other local branch holding commits the task
+// branch does not have and no ref on origin has. A commit origin already has is not work
+// the run would drop. $1 is the work area and $2 the task id.
 //
 // Refs are spelled out in full: a short name is disambiguated with a `heads/` prefix when
 // a tag shares it, which would turn refs/heads/<name> into refs/heads/heads/<name>.
@@ -395,7 +401,7 @@ if ! head=$(git -C "$work" symbolic-ref --quiet HEAD); then
   head="detached at $(git -C "$work" rev-parse --short HEAD)"
 fi
 if [ "$head" != "$ref" ] && git -C "$work" rev-parse --verify --quiet HEAD >/dev/null &&
-   [ "$(git -C "$work" rev-list --count HEAD --not "$ref")" -gt 0 ]; then
+   [ "$(git -C "$work" rev-list --count HEAD --not --remotes=origin "$ref")" -gt 0 ]; then
   printf 'HEAD is %s, not %s\n' "${head#refs/heads/}" "$branch"
 fi
 for other in $(git -C "$work" for-each-ref --format='%(refname)' refs/heads); do
