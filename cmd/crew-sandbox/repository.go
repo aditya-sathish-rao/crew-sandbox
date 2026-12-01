@@ -424,11 +424,13 @@ mkdir -p "$HOME/work"
 exists=0
 behind=""
 head=""
+pushed=""
 if [ -d "$work/.git" ]; then
   url=$(git -C "$work" config --get remote.origin.url || true)
   if [ "$url" != "https://github.com/$repo.git" ]; then
     refuse "the clone in $work is of ${url:-no repository}, not $repo: a task id names one work area and one branch, so run $repo with a new task id"
   fi
+  pushed=$(git -C "$work" config --local --get crew.pushed || true)
   git -C "$work" -c credential.helper="$helper" fetch --prune --quiet origin
   head=$(git -C "$work" symbolic-ref --quiet HEAD || true)
 else
@@ -436,6 +438,13 @@ else
 fi
 if git -C "$work" rev-parse --verify --quiet "$ref" >/dev/null; then
   exists=1
+  # A branch this run published and origin no longer has was merged and had its head
+  # branch deleted, or dropped on purpose. Publishing it again would resurrect work
+  # origin already closed and offer a pull request that cannot open.
+  if [ "$pushed" = "$branch" ] &&
+     ! git -C "$work" rev-parse --verify --quiet "$origin_ref" >/dev/null; then
+    refuse "origin no longer has $branch, so the task's work is already merged or its branch was deleted upstream; run with a new task id to continue, and if you still need what is in the guest's clone at $work, attach with 'crew-sandbox attach' and push it from there"
+  fi
   # What origin holds now is the starting point: a branch that only moved ahead is
   # taken as it is, and one that also holds commits this clone does not is refused
   # instead of replaced by a push.
@@ -571,10 +580,13 @@ git -C "$1" rev-list --count "refs/heads/agent/$2" --not --remotes=origin
 // pushScript publishes the task branch. It never forces: the prepare step has already
 // made this clone contain what origin's branch holds, so the push is a fast-forward, and
 // a branch that moved since then fails here instead of losing the commits it gained.
+// The push is also recorded in the clone, because a branch that origin deleted later
+// cannot be told from a branch that was never pushed without that memory.
 // $1 is the work area and $2 the task id.
 const pushScript = `set -eu
 git -C "$1" -c credential.helper="$HOME/.crew/$2/credential.sh" \
   push --quiet origin "refs/heads/agent/$2:refs/heads/agent/$2"
+git -C "$1" config --local crew.pushed "agent/$2"
 `
 
 // forgetScript takes this task's copy of the token, and the helper that reads it, back

@@ -113,10 +113,12 @@ when origin's `agent/<task>` has moved ahead, so a re-run carries on from what i
 published, and it refuses when origin's branch also holds a commit the clone does not -
 someone pushed to it, or the agent rewrote its own history - rather than force-replacing
 what is there. The push itself is never forced, and the token still cannot touch the
-default branch. Uncommitted work in the kept clone is never stashed or thrown away: when
-it is in the way of switching back to `agent/<task>` or taking what origin pushed, the
-prepare step refuses and names the files, so the operator has to commit or discard them
-in the guest and run the task again.
+default branch. A branch origin no longer has is not recreated: a task whose branch was
+merged and deleted upstream is refused, because publishing it again would resurrect work
+origin already closed and offer a pull request that cannot open. Uncommitted work in the
+kept clone is never stashed or thrown away: when it is in the way of switching back to
+`agent/<task>` or taking what origin pushed, the prepare step refuses and names the files,
+so the operator has to commit or discard them in the guest and run the task again.
 
 These situations stop the run instead of guessing, because only `agent/<task>` leaves
 the guest. If the clone holds commits on another branch, or on a detached HEAD, that
@@ -127,7 +129,11 @@ on the agent's behalf. Where HEAD happens to sit is not the test: a HEAD whose c
 already on `agent/<task>` or on origin has nothing to hold back. And if a clone does not
 hold `agent/<task>` while origin already does, the prepare step refuses rather than
 create the branch from the default branch and replace what was pushed: reuse the clone
-that holds it, or run with a new task id.
+that holds it, or run with a new task id. The reverse is refused too: a clone that holds
+`agent/<task>` while origin no longer does is a task whose branch was merged or deleted
+upstream, so the prepare step stops and names the branch rather than recreating it,
+because pushing again would resurrect work origin already closed. Continue with a new
+task id, and attach to the guest if that clone still holds anything you need.
 
 ## Resolved decisions
 

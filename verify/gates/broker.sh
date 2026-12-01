@@ -247,8 +247,10 @@ fi
 
 # 4. Repository mode's only exit: a real clone and a real push with this token. The
 # API probes above prove the token's scope; this proves the operation repository mode
-# actually performs, through git. The token reaches git the same way the guest's does -
-# a credential helper, not an argv - so it never appears in a process list.
+# actually performs, through git. The token reaches git through a credential helper rather
+# than an argv, so it stays out of the process list's arguments; this gate's helper reads
+# it from the environment, which the same user can still see, where the guest's helper
+# reads a 0600 file.
 push_branch="agent/${task}-push"
 pushed=0
 push_dir=$(mktemp -d)

@@ -866,6 +866,16 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 	if !strings.Contains(report, "HEAD is fix") || !strings.Contains(report, "fix holds 1 commit") {
 		t.Fatalf("a commit on another branch was reported as %q", report)
 	}
+	// The report is the wire between the script and the run: the same bytes have to
+	// become the refusal, or a rename on either side leaves the run publishing work it
+	// was about to drop.
+	refusal := unpublishedRefusal("agent/task-1", work, report)
+	if refusal == nil {
+		t.Fatalf("the report did not become the run's refusal: %q", report)
+	}
+	if !strings.Contains(refusal.Error(), "fix holds 1 commit") {
+		t.Fatalf("the refusal dropped the report: %v", refusal)
+	}
 	// Switching back to the task branch does not make the commit on fix disappear, and
 	// the task branch itself is clean and up to date at this point.
 	gitIn(t, gitBin, work, "switch", "--quiet", "agent/task-1")
@@ -1458,6 +1468,73 @@ func bashScriptErr(t *testing.T, script string, args ...string) (string, error) 
 func installGuestCredential(t *testing.T, task string) {
 	t.Helper()
 	installGuestToken(t, task, testToken)
+}
+
+// TestPrepareScriptRefusesToRecreateABranchOriginDeleted covers a task whose branch was
+// merged and had its head branch deleted upstream. Publishing it again would resurrect
+// work origin already closed and offer a pull request that cannot open, so a branch this
+// clone published and origin no longer has is refused. A branch that was never pushed
+// stays reusable: that retry is why a task id exists.
+func TestPrepareScriptRefusesToRecreateABranchOriginDeleted(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the clone script has nothing to talk to")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	installGuestCredential(t, "task-1")
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
+	seed := t.TempDir()
+	gitIn(t, gitBin, seed, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "README.md")
+	gitIn(t, gitBin, seed, "-c", "user.name=seed", "-c", "user.email=seed@example.com", "commit", "--quiet", "-m", "seed")
+	gitIn(t, gitBin, seed, "remote", "add", "origin", origin)
+	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
+	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
+
+	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
+		t.Fatalf("prepareScript failed: %v\n%s", err, out)
+	}
+	work := filepath.Join(home, "work", "task-1")
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, work, "add", "a.txt")
+	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "a")
+	bashScript(t, pushScript, work, "task-1")
+
+	// The operator merges the pull request, and GitHub deletes the head branch.
+	gitIn(t, gitBin, origin, "update-ref", "-d", "refs/heads/agent/task-1")
+
+	out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1")
+	if err == nil {
+		t.Fatalf("prepareScript recreated a branch origin deleted: %s", out)
+	}
+	for _, want := range []string{"origin no longer has agent/task-1", "already merged", "new task id", "crew-sandbox attach"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("the refusal does not say %q: %s", want, out)
+		}
+	}
+	if put, err := exec.Command(gitBin, "-C", origin, "rev-parse", "--verify", "--quiet", "refs/heads/agent/task-1").CombinedOutput(); err == nil {
+		t.Fatalf("origin has agent/task-1 again at %s", put)
+	}
+
+	// A clone whose branch was never published is still reusable.
+	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-2"); err != nil {
+		t.Fatalf("prepareScript failed: %v\n%s", err, out)
+	}
+	work2 := filepath.Join(home, "work", "task-2")
+	if err := os.WriteFile(filepath.Join(work2, "b.txt"), []byte("b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-2"); err != nil {
+		t.Fatalf("prepareScript refused a clone that never published: %v\n%s", err, out)
+	}
 }
 
 // installGuestToken is installGuestCredential with a token the caller chooses.
