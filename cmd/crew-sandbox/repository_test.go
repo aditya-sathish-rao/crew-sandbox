@@ -187,7 +187,7 @@ func TestRepositoryModeClonesAndPushesWithoutAHostMount(t *testing.T) {
 	for _, want := range []string{
 		"clone --quiet https://github.com/acme/widget.git",
 		"switch --quiet --create agent/task-1",
-		"push --quiet --force origin refs/heads/agent/task-1:refs/heads/agent/task-1",
+		"push --quiet origin refs/heads/agent/task-1:refs/heads/agent/task-1",
 	} {
 		if !strings.Contains(git, want) {
 			t.Fatalf("the guest never ran %q; git argv was:\n%s", want, git)
@@ -589,8 +589,8 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 		t.Fatalf("origin has %s on agent/task-1, the clone has %s", pushed, gitIn(t, gitBin, work, "rev-parse", "HEAD"))
 	}
 
-	// A second run of the same task must not fail on a non-fast-forward, and must not
-	// claim there is something to push when there is not.
+	// Publishing the same tip again is a fast-forward that changes nothing, and the count
+	// must not claim there is something to push when there is not.
 	bashScript(t, pushScript, work, "task-1")
 
 	// Committed work that agent/task-1 does not carry has to be reported, or the run
@@ -715,6 +715,95 @@ func TestGuestScriptsHandleAMissingTaskBranch(t *testing.T) {
 	}
 	if pending := strings.TrimSpace(bashScript(t, pendingScript, work, "task-1")); pending != "0" {
 		t.Fatalf("pending count with the task branch absent = %q, want 0", pending)
+	}
+}
+
+// TestPublishingNeverDiscardsCommitsOnTheTaskBranch covers a branch that moved on origin
+// after the guest last pushed it. A clone that is only behind takes the new tip and
+// publishes on top of it; a clone that also holds a commit of its own is refused, and the
+// push itself refuses too, because replacing the branch would drop what someone else
+// published.
+func TestPublishingNeverDiscardsCommitsOnTheTaskBranch(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the guest scripts have nothing to talk to")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	installGuestCredential(t, "task-1")
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
+	seed := t.TempDir()
+	gitIn(t, gitBin, seed, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "README.md")
+	gitIn(t, gitBin, seed, "-c", "user.name=seed", "-c", "user.email=seed@example.com", "commit", "--quiet", "-m", "seed")
+	gitIn(t, gitBin, seed, "remote", "add", "origin", origin)
+	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
+	// The script clones https://github.com/OWNER/NAME, so insteadOf points that at the
+	// local repository and the shipped script runs unmodified.
+	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
+
+	commit := func(dir, name string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, gitBin, dir, "add", name)
+		gitIn(t, gitBin, dir, "-c", "user.name=writer", "-c", "user.email=writer@example.com", "commit", "--quiet", "-m", name)
+		return strings.TrimSpace(gitIn(t, gitBin, dir, "rev-parse", "HEAD"))
+	}
+
+	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
+		t.Fatalf("prepareScript failed: %v\n%s", err, out)
+	}
+	work := filepath.Join(home, "work", "task-1")
+	commit(work, "a.txt")
+	bashScript(t, pushScript, work, "task-1")
+
+	// Somebody else pushes a fixup on top of what the guest published.
+	reviewer := filepath.Join(t.TempDir(), "reviewer")
+	gitIn(t, gitBin, "", "clone", "--quiet", origin, reviewer)
+	gitIn(t, gitBin, reviewer, "switch", "--quiet", "agent/task-1")
+	fixup := commit(reviewer, "b.txt")
+	gitIn(t, gitBin, reviewer, "push", "--quiet", "origin", "agent/task-1")
+
+	// A clone that is only behind starts from the new tip and publishes on top of it.
+	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
+		t.Fatalf("prepareScript refused a clone that was only behind: %v\n%s", err, out)
+	}
+	if head := strings.TrimSpace(gitIn(t, gitBin, work, "rev-parse", "HEAD")); head != fixup {
+		t.Fatalf("the reused clone is at %s, want origin's tip %s", head, fixup)
+	}
+	pushed := commit(work, "c.txt")
+	bashScript(t, pushScript, work, "task-1")
+	if tip := strings.TrimSpace(gitIn(t, gitBin, origin, "rev-parse", "refs/heads/agent/task-1")); tip != pushed {
+		t.Fatalf("origin's agent/task-1 is %s, want the pushed commit %s", tip, pushed)
+	}
+
+	// The reviewer pushes again while the guest holds a commit of its own on the old tip:
+	// neither side contains the other, so publishing has to stop rather than replace.
+	gitIn(t, gitBin, reviewer, "fetch", "--quiet", "origin")
+	gitIn(t, gitBin, reviewer, "merge", "--ff-only", "--quiet", "origin/agent/task-1")
+	later := commit(reviewer, "d.txt")
+	gitIn(t, gitBin, reviewer, "push", "--quiet", "origin", "agent/task-1")
+	commit(work, "e.txt")
+
+	out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1")
+	if err == nil {
+		t.Fatalf("prepareScript replaced a branch that origin moved: %s", out)
+	}
+	if !strings.Contains(out, "agent/task-1") || !strings.Contains(out, "discard") {
+		t.Fatalf("the refusal does not name the branch and what it would lose: %s", out)
+	}
+	if out, err := bashScriptErr(t, pushScript, work, "task-1"); err == nil {
+		t.Fatalf("the push replaced a branch that origin moved: %s", out)
+	}
+	if tip := strings.TrimSpace(gitIn(t, gitBin, origin, "rev-parse", "refs/heads/agent/task-1")); tip != later {
+		t.Fatalf("origin's agent/task-1 moved from %s to %s", later, tip)
 	}
 }
 

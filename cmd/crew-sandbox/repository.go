@@ -374,6 +374,18 @@ else
 fi
 if git -C "$work" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
   git -C "$work" switch --quiet "$branch"
+  # What origin holds now is the starting point: a branch that only moved ahead is taken
+  # as it is, and one that also holds commits this clone does not is refused instead of
+  # replaced by a push.
+  if git -C "$work" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null &&
+     ! git -C "$work" merge-base --is-ancestor "refs/remotes/origin/$branch" "$branch"; then
+    if git -C "$work" merge-base --is-ancestor "$branch" "refs/remotes/origin/$branch"; then
+      git -C "$work" merge --ff-only --quiet "refs/remotes/origin/$branch"
+    else
+      printf 'origin has commits on %s that this clone does not, so publishing it would discard them; run with a new task id, or move %s on origin first\n' "$branch" "$branch" >&2
+      exit 1
+    fi
+  fi
 else
   if git -C "$work" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
     printf 'origin already has %s and this clone does not, so creating it here would replace the branch on origin with work that does not contain what was pushed; reuse the guest clone that holds it, or run with a new task id\n' "$branch" >&2
@@ -435,13 +447,13 @@ fi
 git -C "$1" rev-list --count "refs/heads/agent/$2" --not --remotes=origin
 `
 
-// pushScript publishes the task branch. The force is confined to a ref only this
-// task writes, and the token cannot touch the default branch: a re-run replaces its
-// own branch instead of failing on a non-fast-forward. $1 is the work area and $2
-// the task id.
+// pushScript publishes the task branch. It never forces: the prepare step has already
+// made this clone contain what origin's branch holds, so the push is a fast-forward, and
+// a branch that moved since then fails here instead of losing the commits it gained.
+// $1 is the work area and $2 the task id.
 const pushScript = `set -eu
 git -C "$1" -c credential.helper="$HOME/.crew/$2/credential.sh" \
-  push --quiet --force origin "refs/heads/agent/$2:refs/heads/agent/$2"
+  push --quiet origin "refs/heads/agent/$2:refs/heads/agent/$2"
 `
 
 // forgetScript takes this task's copy of the token, and the helper that reads it, back

@@ -84,11 +84,14 @@ What happens, in order:
 5. You review the branch as an ordinary pull request and merge or discard it.
 
 `--task NAME` names the work area and the branch instead of generating `crew-<hex>`, which
-is how a run picks up the clone an earlier run of the same task left behind. A clone that
-does not hold `agent/<task>` while origin already does is refused instead of replacing
-what was pushed: reuse the guest clone that holds it, or use a new task id. So is a
-task's clone that is of a different repository, because a task id names one work area as
-well as one branch. `--broker-port` names the broker when it is not listening on 3129.
+is how a run picks up the clone an earlier run of the same task left behind. Publishing
+only ever moves `agent/<task>` forward: the prepare step takes a branch that origin pushed
+ahead as it is, and a clone that does not hold `agent/<task>` while origin already does is
+refused rather than replacing what was pushed. A clone that holds the branch but not what
+origin's copy of it holds is refused for the same reason, since publishing it would drop
+that work; use a new task id, or move the branch on origin first. So is a task's clone
+that is of a different repository, because a task id names one work area as well as one
+branch. `--broker-port` names the broker when it is not listening on 3129.
 One task takes one repository: the token is scoped to a single repository and the work
 leaves as a single branch, so a second `--repository` is refused rather than quietly
 dropped.

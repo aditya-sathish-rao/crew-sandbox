@@ -103,18 +103,22 @@ The task id is validated (`[A-Za-z0-9._-]{1,128}`, no `..`, not ending in a dot 
 `--task NAME` reuses the work area an earlier run of the same task left behind: the
 prepare step fetches into the existing clone and switches back to `agent/<task>`. A task
 id names one work area as well as one branch, so a clone that is of a different
-repository is refused rather than worked in under a token minted for another. Pushing
-force-replaces that one ref, because a re-run of a task should replace its own branch
-rather than fail on a non-fast-forward; the token still cannot touch the default branch.
+repository is refused rather than worked in under a token minted for another. Publishing
+never replaces commits already on the branch: the prepare step fast-forwards the clone
+when origin's `agent/<task>` has moved ahead, so a re-run carries on from what is already
+published, and it refuses when origin's branch also holds a commit the clone does not -
+someone pushed to it, or the agent rewrote its own history - rather than force-replacing
+what is there. The push itself is never forced, and the token still cannot touch the
+default branch.
 
-Two situations stop the run instead of guessing, because only `agent/<task>` leaves
+These situations stop the run instead of guessing, because only `agent/<task>` leaves
 the guest. If the clone holds commits on another branch, or on a detached HEAD, that
 neither `agent/<task>` nor origin already has, the run names where that work is and
 refuses to publish. Where HEAD happens to sit is not the test: a HEAD whose commit is
 already on `agent/<task>` or on origin has nothing to hold back. And if a clone does not
 hold `agent/<task>` while origin already does, the prepare step refuses rather than
-create the branch from the default branch and force-replace what was pushed: reuse the
-clone that holds it, or run with a new task id.
+create the branch from the default branch and replace what was pushed: reuse the clone
+that holds it, or run with a new task id.
 
 ## Resolved decisions
 
@@ -128,6 +132,11 @@ clone that holds it, or run with a new task id.
 - **Multi-repository tasks?** Refused, naming the refusal: one token, one repository,
   one branch. A second `--repository` (or a comma-separated list) fails at the CLI
   boundary, before the broker is asked for anything.
+- **Is the push forced?** No. A task branch can only move forward: the prepare step
+  fast-forwards a clone that is behind, and refuses when origin holds a commit the clone
+  does not, so a commit someone else pushed to `agent/<task>` cannot be dropped by the
+  run that publishes after them. A re-run after the agent rewrote its own history is
+  refused too, and needs a new task id.
 - **Does this replace `--writable`?** Not here. `--writable` keeps its current
   behaviour and warning; retiring it is a separate decision.
 - **Who commits?** The agent, in the clone. The tool pushes what was committed and
