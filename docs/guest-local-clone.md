@@ -97,9 +97,9 @@ crew-sandbox: pushed agent/crew-7f3a1c02 to acme/widget; review it with, in a ho
   gh pr create --head agent/crew-7f3a1c02
 ```
 
-The task id is validated (a letter or digit first, then `[A-Za-z0-9._-]` up to 128
-characters, no `..`, not ending in a dot or `.lock`), so it can be used directly as a ref
-component and a directory name.
+The task id is validated (128 characters in total: a letter or digit first, then up to 127
+more from `[A-Za-z0-9._-]`, no `..`, not ending in a dot or `.lock`), so it can be used
+directly as a ref component and a directory name.
 
 `--task NAME` reuses the work area an earlier run of the same task left behind: the
 prepare step fetches into the existing clone and switches back to `agent/<task>`. A task
