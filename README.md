@@ -73,30 +73,35 @@ What happens, in order:
    mounted, so there is nowhere for the agent to plant a hook, a `Makefile` or an
    `.envrc` that would run on your machine.
 3. The command runs in that clone as the `agent` account.
-4. What the agent committed is pushed to `refs/heads/agent/<task>` with the same token,
-   which is then removed from the guest and revoked. Uncommitted changes are reported and
-   left in the clone, not committed on the agent's behalf. So are commits anywhere in the
-   clone that neither `agent/<task>` nor origin already has - on another branch or on a
-   detached HEAD - because only `agent/<task>` leaves: the run names where that work is
-   and refuses to publish instead of leaving it behind silently. A clone whose HEAD is
-   elsewhere but whose commit is already on `agent/<task>` or on origin has nothing to
-   hold back, so it publishes normally.
+4. What the agent committed is pushed to `refs/heads/agent/<task>`. An installation token
+   lives one hour, so the publish does not reuse the one the clone got: right before the
+   push the CLI revokes it and mints a fresh token for the same task and repository, hands
+   that to the guest, and pushes with it. A push that is refused is retried once with
+   another fresh token. The token is then removed from the guest and revoked, and the
+   broker replaces and revokes a token when a task asks for one while it still holds one.
+   Uncommitted changes are reported and left in the clone, not committed on the agent's
+   behalf. So are commits anywhere in the clone that neither `agent/<task>` nor origin
+   already has - on another branch or on a detached HEAD - because only `agent/<task>`
+   leaves: the run names where that work is and refuses to publish instead of leaving it
+   behind silently. A clone whose HEAD is elsewhere but whose commit is already on
+   `agent/<task>` or on origin has nothing to hold back, so it publishes normally.
 5. You review the branch as an ordinary pull request and merge or discard it.
 
 `--task NAME` names the work area and the branch instead of generating `crew-<hex>`, which
 is how a run picks up the clone an earlier run of the same task left behind. Publishing
 only ever moves `agent/<task>` forward: the prepare step takes a branch that origin pushed
 ahead as it is, and a clone that does not hold `agent/<task>` while origin already does is
-refused rather than replacing what was pushed. A clone that holds the branch and a commit
-origin's copy of it does not is refused for the same reason, since publishing it would
-drop that work; use a new task id, or move the branch on origin first. So is a task's
-clone that is of a different repository, because a task id names one work area as well as
-one branch. Uncommitted work in a kept clone is never stashed or thrown away: when it is
-in the way of switching back to `agent/<task>` or taking what origin pushed, the run
-stops and names the files, so commit or discard them in the guest and run the task again.
-`--broker-port` names the broker when it is not listening on 3129. One task takes one
-repository: the token is scoped to a single repository and the work leaves as a single
-branch, so a second `--repository` is refused rather than quietly dropped.
+refused rather than replacing what was pushed. A branch that moved on both sides - the
+clone holds a commit origin's copy does not and origin's copy holds one the clone does
+not - is refused for the same reason, since publishing it would drop that work; use a new
+task id, or move the branch on origin first. So is a task's clone that is of a different
+repository, because a task id names one work area as well as one branch. Uncommitted work
+in a kept clone is never stashed or thrown away: when it is in the way of switching back
+to `agent/<task>` or taking what origin pushed, the run stops and names the files, so
+commit or discard them in the guest and run the task again. `--broker-port` names the
+broker when it is not listening on 3129. One task takes one repository: the token is
+scoped to a single repository and the work leaves as a single branch, so a second
+`--repository` is refused rather than quietly dropped.
 
 Repository mode needs a guest created from the current `lima.yaml`, because that is what
 installs `git` and the guest-wide identity a commit needs. A guest that already carries a

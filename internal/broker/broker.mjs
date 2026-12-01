@@ -250,11 +250,28 @@ const handle = async (request, response) => {
       reply(response, 403, { error: `${repo} is not in the broker allowlist` });
       return;
     }
-    if (issued.has(task)) {
+    const held = issued.get(task);
+    if (held && held.repo !== repo) {
       reply(response, 409, {
-        error: `${task} already holds a token; revoke it first`,
+        error: `${task} holds a token for ${held.repo}, not ${repo}; a task takes one repository`,
       });
       return;
+    }
+    // A mint for a task that already holds a token replaces it, so a run can ask for a
+    // fresh credential when the one it started with has reached its hour. The superseded
+    // token is revoked in the same operation: live credentials never accumulate.
+    if (held) {
+      issued.delete(task);
+      try {
+        const revoked = await revoke(held.token);
+        console.error(
+          `REPLACE task=${task} repo=${held.repo} revoked=${revoked}`,
+        );
+      } catch (error) {
+        console.error(
+          `REPLACE task=${task} repo=${held.repo} failed: ${error.message}`,
+        );
+      }
     }
     try {
       const minted = await mint(repo);

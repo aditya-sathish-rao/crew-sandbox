@@ -1,7 +1,11 @@
 # `internal/broker`
 
 The host-side GitHub token broker. A crewmate never holds a GitHub credential: it asks
-the broker for a token scoped to one repository, and the token expires on its own.
+the broker for a token scoped to one repository, and the token expires on its own. A task
+may ask again - the publish step does, because a run can outlast the token's hour - and
+the broker replaces the token it holds for that task, revoking the superseded one in the
+same request so live credentials never accumulate. A mint for a different repository than
+the one the task already holds is refused.
 
 `broker.mjs` is ported from `agentic-dev-env`, with one deliberate divergence: the
 request handler is wrapped so a request it cannot parse answers 500 instead of

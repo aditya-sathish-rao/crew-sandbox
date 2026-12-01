@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aditya-sathish-rao/crew-sandbox/internal/lima"
 )
@@ -37,12 +39,29 @@ type fakeBroker struct {
 	server *httptest.Server
 	repos  []string
 	// mintStatus, when set, makes POST /token fail with that status and a message, so
-	// a refusal can be tested without a real GitHub App.
-	mintStatus  int
-	mintMessage string
+	// a refusal can be tested without a real GitHub App. mintFailAfter lets that many
+	// mints succeed first, so a test can break the credential a publish needs without
+	// breaking the one the clone got.
+	mintStatus    int
+	mintMessage   string
+	mintFailAfter int
+	// cloneExpired makes the first token report an expiry in the past, which is what a
+	// command that ran longer than the token's hour leaves behind.
+	cloneExpired bool
 
 	mu       sync.Mutex
+	mints    int
 	requests []brokerRequest
+}
+
+// tokenFor names the token the nth mint hands out. The clone's is the distinctive
+// constant the other tests look for; later ones are marked, so a test can tell which
+// credential a push presented.
+func (b *fakeBroker) tokenFor(mint int) string {
+	if mint <= 1 {
+		return testToken
+	}
+	return fmt.Sprintf("%s-%d", testToken, mint)
 }
 
 func newFakeBroker(t *testing.T, repos ...string) *fakeBroker {
@@ -58,14 +77,22 @@ func newFakeBroker(t *testing.T, repos ...string) *fakeBroker {
 		case r.Method == http.MethodGet && r.URL.Path == "/health":
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "issued": 0, "repos": b.repos})
 		case r.Method == http.MethodPost && r.URL.Path == "/token":
-			if b.mintStatus != 0 {
+			b.mu.Lock()
+			b.mints++
+			mint := b.mints
+			b.mu.Unlock()
+			if b.mintStatus != 0 && (b.mintFailAfter == 0 || mint > b.mintFailAfter) {
 				w.WriteHeader(b.mintStatus)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": b.mintMessage})
 				return
 			}
+			expires := time.Now().Add(time.Hour)
+			if mint == 1 && b.cloneExpired {
+				expires = time.Now().Add(-time.Hour)
+			}
 			_ = json.NewEncoder(w).Encode(map[string]string{
-				"token":      testToken,
-				"expires_at": "2026-01-01T00:00:00Z",
+				"token":      b.tokenFor(mint),
+				"expires_at": expires.UTC().Format(time.RFC3339),
 			})
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/token/"):
 			w.WriteHeader(http.StatusNoContent)
@@ -107,6 +134,15 @@ case " $* " in
   *" rev-parse "*" refs/remotes/"*) exit 1 ;;
   *" rev-parse "*) [ -e "$FM_FAKE_GIT_LOG.created" ] || exit 1 ;;
   *" rev-list "*) printf '1\n' ;;
+  *" push "*)
+    # What the push presents: the credential file the helper reads, at push time.
+    { cat "$HOME"/.crew/*/token 2>/dev/null; echo; } >> "$FM_FAKE_GIT_LOG.token"
+    attempts=$(( $(cat "$FM_FAKE_GIT_LOG.attempts" 2>/dev/null || echo 0) + 1 ))
+    echo "$attempts" > "$FM_FAKE_GIT_LOG.attempts"
+    if [ "${FM_FAKE_GIT_FAIL_PUSHES:-0}" -ge "$attempts" ]; then
+      exit 1
+    fi
+    ;;
 esac
 exit 0
 `
@@ -159,6 +195,16 @@ func (e repositoryRunEnv) gitArgv(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return string(logged)
+}
+
+// gitTokens is the credential each push presented, one per line, in order.
+func (e repositoryRunEnv) gitTokens(t *testing.T) []string {
+	t.Helper()
+	presented, err := os.ReadFile(e.gitLog + ".token")
+	if err != nil {
+		t.Fatalf("git recorded no credential at push time: %v", err)
+	}
+	return strings.Fields(string(presented))
 }
 
 func TestRepositoryModeClonesAndPushesWithoutAHostMount(t *testing.T) {
@@ -285,6 +331,100 @@ func TestRepositoryModeHandsTheTokenToTheGuestAndTakesItBack(t *testing.T) {
 	}
 }
 
+func TestPublishReplacesTheTokenTheCloneSpent(t *testing.T) {
+	// A GitHub installation token lives one hour, so a command that ran longer leaves the
+	// clone's token spent. The publish has to mint its own, and the token it replaces has
+	// to be revoked rather than left live.
+	env := newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+	broker.cloneExpired = true
+
+	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(env.gitArgv(t), "push --quiet origin refs/heads/agent/task-1") {
+		t.Fatalf("the run did not publish:\n%s", env.gitArgv(t))
+	}
+	if presented := env.gitTokens(t); len(presented) != 1 || presented[0] != testToken+"-2" {
+		t.Fatalf("the push presented %v, want the freshly minted %s", presented, testToken+"-2")
+	}
+
+	var order []string
+	for _, request := range broker.seen() {
+		if strings.HasPrefix(request.Path, "/token") {
+			order = append(order, request.Method+" "+request.Path)
+		}
+	}
+	want := []string{
+		"POST /token",
+		"DELETE /token/task-1",
+		"POST /token",
+		"DELETE /token/task-1",
+	}
+	if strings.Join(order, ", ") != strings.Join(want, ", ") {
+		t.Fatalf("the run asked the broker for %v, want %v", order, want)
+	}
+}
+
+func TestPublishRetriesOnceWithAFreshCredential(t *testing.T) {
+	// A push the remote refuses gets exactly one more credential and one more attempt,
+	// and the second attempt presents the newly minted token.
+	env := newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+	t.Setenv("FM_FAKE_GIT_FAIL_PUSHES", "1")
+
+	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if pushes := strings.Count(env.gitArgv(t), "push --quiet origin refs/heads/agent/task-1"); pushes != 2 {
+		t.Fatalf("the guest pushed %d times, want the one retry", pushes)
+	}
+	presented := env.gitTokens(t)
+	if len(presented) != 2 || presented[1] != testToken+"-3" {
+		t.Fatalf("the pushes presented %v, want the retry to use %s", presented, testToken+"-3")
+	}
+}
+
+func TestPublishRetriesOnlyOnce(t *testing.T) {
+	// The retry is bounded: a push that is still refused after a fresh credential ends
+	// the run instead of looping.
+	env := newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+	t.Setenv("FM_FAKE_GIT_FAIL_PUSHES", "9")
+
+	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"})
+	if err == nil {
+		t.Fatal("the run reported a publish that never happened")
+	}
+	if !strings.Contains(err.Error(), "could not push") {
+		t.Fatalf("the failure does not name the push: %v", err)
+	}
+	if pushes := strings.Count(env.gitArgv(t), "push --quiet origin refs/heads/agent/task-1"); pushes != 2 {
+		t.Fatalf("the guest pushed %d times, want the one retry and no more", pushes)
+	}
+}
+
+func TestPublishSaysWhenTheBrokerCannotIssueACredential(t *testing.T) {
+	// A publish whose credential cannot be minted has to fail as that, not as the guest
+	// push's exit status: the operator can act on the first and not on the second.
+	newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+	broker.mintStatus = http.StatusBadGateway
+	broker.mintMessage = "the App could not mint a token"
+	broker.mintFailAfter = 1
+
+	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"})
+	if err == nil {
+		t.Fatal("the run published without a credential for the push")
+	}
+	if !strings.Contains(err.Error(), "could not issue a credential") {
+		t.Fatalf("the failure does not name the broker: %v", err)
+	}
+	if strings.Contains(err.Error(), "exit status") {
+		t.Fatalf("the failure reads as a guest push error: %v", err)
+	}
+}
+
 func TestRepositoryModeRefusesAnUnreachableBroker(t *testing.T) {
 	// A run that cannot publish leaves nothing to review, so the missing broker has to
 	// fail the run before the agent starts rather than at the push.
@@ -326,13 +466,13 @@ func TestRepositoryModeRefusesAMintTheBrokerRejects(t *testing.T) {
 	newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
 	broker.mintStatus = http.StatusConflict
-	broker.mintMessage = "task-1 already holds a token; revoke it first"
+	broker.mintMessage = "task-1 holds a token for acme/widget, not acme/gadget; a task takes one repository"
 
 	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"})
 	if err == nil {
 		t.Fatal("repository mode started after the broker refused to mint")
 	}
-	if !strings.Contains(err.Error(), "already holds a token") {
+	if !strings.Contains(err.Error(), "holds a token for") {
 		t.Fatalf("the broker's refusal was lost: %v", err)
 	}
 }

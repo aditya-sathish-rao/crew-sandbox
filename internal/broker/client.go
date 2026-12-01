@@ -37,9 +37,10 @@ func RevokeAll(ctx context.Context, baseURL string) (Revoked, error) {
 }
 
 // Mint asks a running broker for a token that GitHub scopes to repo, for task. The
-// broker refuses a repository outside its allowlist and a task that already holds
-// a token; its own explanation is carried through, because that message is what
-// tells the operator which lock refused.
+// broker refuses a repository outside its allowlist, and a task that already holds a
+// token for a different repository; minting again for the same repository replaces the
+// held token and revokes it. Its own explanation is carried through, because that
+// message is what tells the operator which lock refused.
 func Mint(ctx context.Context, baseURL, task, repo string) (Minted, error) {
 	var minted Minted
 	body := map[string]string{"task": task, "repo": repo}
@@ -72,9 +73,9 @@ func Revoke(ctx context.Context, baseURL, task string) error {
 // call performs one broker request and decodes a successful JSON answer into out.
 //
 // A non-2xx answer is an error that carries the broker's own message: every refusal
-// here (403 outside the allowlist, 409 a task that already holds a token) is
-// something the caller has to show the operator, and a bare status code would hide
-// which lock refused.
+// here (403 outside the allowlist, 409 a task that holds a token for another
+// repository) is something the caller has to show the operator, and a bare status
+// code would hide which lock refused.
 func call(ctx context.Context, method, baseURL, path string, in, out any) error {
 	var body io.Reader
 	if in != nil {

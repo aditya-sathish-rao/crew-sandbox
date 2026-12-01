@@ -38,6 +38,9 @@ operator                               agent
   |                                       clone OWNER/NAME over https
   |                                       through the egress proxy
   |                                       work, commit on agent/<task>
+  | mint a fresh token, revoke the old   |
+  |   (the clone's token lives an hour)  |
+  |-------------------------------------->| token file, replaced for the push
   |                                       push refs/heads/agent/<task>
   |<--------------------------------------|
   | revoke the token, remove the file     |
@@ -62,8 +65,8 @@ Three ways to bring work out, in order of preference:
 It already exists, already authenticates to GitHub as the App, already scopes a
 token to one repository, and already refuses to let a token touch the default
 branch. Pushing a branch is exactly the operation it was built to authorize, and it
-keeps the "the guest holds no long-lived credential" property: the token is minted
-for the push and revoked at teardown.
+keeps the "the guest holds no long-lived credential" property: the tokens are minted for
+the clone and again for the push, and revoked at teardown.
 
 The mint call is the CLI's, on host loopback, as the operator. The guest never talks
 to the broker and the broker's port stays closed to it, so nothing about repository

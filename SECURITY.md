@@ -149,11 +149,17 @@ It authenticates the guest to the host gateway and is not a credential to anythi
 else. Destroying and recreating the VM writes a new one; `up` on an existing VM does
 not rotate it.
 
-Repository mode's GitHub token gets the same treatment with one more step: `run
---repository` mints it host-side over the broker's loopback route, hands it into the
-guest for the length of that run only — a `0600` file that the guest's git credential
-helper reads, never an argv — and takes it back out before revoking it. The guest never
-reaches the broker, so its port stays closed.
+Repository mode's GitHub tokens get the same treatment with one more step: `run
+--repository` mints one host-side over the broker's loopback route, hands it into the
+guest for the length of that run only - a `0600` file that the guest's git credential
+helper reads, never an argv - and takes it back out before revoking it. The guest never
+reaches the broker, so its port stays closed. Installation tokens live one hour, so the
+token minted for the clone is not what publishes: immediately before the push the CLI
+revokes it and has the broker mint a fresh one for the same task and repository, and a
+push that is still refused is retried once with another fresh token. A broker asked to
+mint for a task that already holds a token revokes the superseded one in the same
+operation, so live credentials never accumulate. Each token lives one hour, and none of
+them outlives the run.
 
 ### 3.6 Privilege is reduced by construction
 
