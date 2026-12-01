@@ -22,8 +22,9 @@
 # job. A `LaunchDaemon` would run as root before login and simply fail.
 #
 # The cost is stated rather than hidden: the services start at login, so a Mac
-# that reboots unattended has no egress proxy until someone logs in. That is
-# cheaper than a daemon holding a key nobody approved.
+# that reboots unattended has no egress proxy until someone logs in, unless
+# automatic sign-in brings a session up. That is cheaper than a daemon holding a
+# key nobody approved.
 #
 # ## The machine's own settings are another flake's business
 #
@@ -293,10 +294,9 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    # No `power.*`, no `system.defaults.loginwindow.autoLoginUser` and no sshd
-    # authentication settings: `github:kunchenguid/headless` owns those, and a
-    # second definition here would silently win or silently lose depending on
-    # which rebuild ran last.
+    # No `power.*` and no `system.defaults.loginwindow.autoLoginUser`:
+    # `github:kunchenguid/headless` owns those, and a second definition here would
+    # silently win or silently lose depending on which rebuild ran last.
 
     # launchd creates the log file but not the directory above it, and a job whose
     # StandardOutPath parent is missing fails to spawn with no useful error. The

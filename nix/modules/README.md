@@ -38,8 +38,8 @@ GUI session, so a vault prompt is answerable and the job can hold a Temporary Ac
 Grant. A `LaunchDaemon` would start as root before login and simply fail.
 
 The cost is stated rather than hidden: the services start at login, so a Mac that reboots
-unattended has no egress proxy until someone logs in. That is cheaper than a daemon
-holding a key nobody approved.
+unattended has no egress proxy until someone logs in, unless automatic sign-in brings a
+session up (below). That is cheaper than a daemon holding a key nobody approved.
 
 ### The machine's own settings belong to another flake
 

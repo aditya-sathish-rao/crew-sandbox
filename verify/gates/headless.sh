@@ -83,36 +83,66 @@ file_owner() {
   stat -c '%U' "$1" 2>/dev/null || stat -f '%Su' "$1" 2>/dev/null || echo unreadable
 }
 
-# sshd_lines: the configuration lines sshd would read, in the order it reads them.
-# sshd keeps the first value it finds for a keyword and ignores later ones, and
-# macOS pulls `/etc/ssh/sshd_config.d/*` in at an `Include` line, so a drop-in
-# counts where that line sits rather than at the end. Expanding the Include in
-# place is what makes a `no` in a drop-in the effective value.
+# sshd_lines <file>: the configuration lines sshd would read, in the order it reads
+# them. sshd keeps the first value it finds for a keyword and ignores later ones,
+# and macOS pulls `/etc/ssh/sshd_config.d/*` in at an `Include` line, so a drop-in
+# counts where that line sits rather than at the end. A drop-in can itself
+# include another file, so Includes are expanded in place all the way down.
 sshd_lines() {
-  local line pattern file
+  local file=$1 line pattern included
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" =~ ^[[:space:]]*Include[[:space:]]+(.+)$ ]]; then
       # shellcheck disable=SC2086  # the patterns are sshd's own globs, expanded here
-      for pattern in ${BASH_REMATCH[1]}; do
+      for pattern in ${BASH_REMATCH[1]//\"/}; do
+        # sshd reads a relative path relative to its own configuration directory.
+        [[ "$pattern" == /* ]] || pattern=/etc/ssh/$pattern
         # shellcheck disable=SC2086
-        for file in $pattern; do
-          [[ -f "$file" ]] && sed -e 's/#.*//' "$file"
+        for included in $pattern; do
+          [[ -f "$included" ]] && sshd_lines "$included"
         done
       done
     else
       printf '%s\n' "$line"
     fi
-  done < "$sshd_config"
+  done < "$file"
 }
 
 # sshd_settings holds the first value of every keyword, so each lookup is a read of
-# what the daemon would apply rather than a grep of one file. Everything from the
-# first `Match` on is conditional on the client, not a global value, so it is not
-# what a password login from the network would meet.
-sshd_settings=$(sshd_lines | awk '
-  { key = tolower($1) }
-  key == "match" { in_match = 1 }
-  !in_match && $2 != "" && !(key in seen) { seen[key] = 1; print key " " $2 }
+# what the daemon would apply rather than a grep of one file. sshd keeps the first
+# value it obtains for a keyword, `ChallengeResponseAuthentication` is its
+# deprecated name for `KbdInteractiveAuthentication` (one shared option), and a
+# `Match` block is conditional on the client, so a value inside one is not what a
+# login from the network meets; `Match all` only ends such a block.
+sshd_settings=$(sshd_lines "$sshd_config" | awk '
+  {
+    line = $0
+    sub(/^[[:space:]]+/, "", line)
+    if (line ~ /^#/ || line == "") next
+    # sshd accepts `Keyword value` and `Keyword=value`, with spaces allowed
+    # around the `=` as well.
+    gsub(/[[:space:]]*=[[:space:]]*/, " ", line)
+    if (match(line, /[[:space:]]/)) {
+      key = tolower(substr(line, 1, RSTART - 1))
+      rest = substr(line, RSTART + RLENGTH)
+    } else {
+      key = tolower(line)
+      rest = ""
+    }
+    sub(/^[[:space:]]+/, "", rest)
+    value = rest
+    sub(/[[:space:]].*$/, "", value)
+    if (value ~ /^".*"$/) value = substr(value, 2, length(value) - 2)
+    if (key == "match") {
+      in_match = (tolower(value) != "all")
+      next
+    }
+    if (in_match || value == "") next
+    if (key == "challengeresponseauthentication") key = "kbdinteractiveauthentication"
+    if (key == "passwordauthentication" || key == "kbdinteractiveauthentication") value = tolower(value)
+    if (key in seen) next
+    seen[key] = 1
+    print key " " value
+  }
 ')
 
 sshd_value() {
@@ -160,15 +190,27 @@ fi
 
 # Automatic sign-in, and the two things that decide whether it can actually start
 # a session: the file macOS reads for the password, and FileVault, which locks the
-# disk before any login so a stored password buys nothing.
-auto_login=$(defaults read "$loginwindow" autoLoginUser 2>/dev/null || true)
-filevault=$(fdesetup isactive 2>/dev/null || true)
-if [[ -n "$auto_login" ]]; then
-  if [[ "$filevault" == "true" ]]; then
-    flunk "the login window signs in '$auto_login' at boot (FileVault is on, so the disk is locked and no session starts until someone unlocks it)"
-  else
-    pass "the login window signs in '$auto_login' at boot"
-  fi
+# disk before any login so a stored password buys nothing. A read that failed for
+# a reason other than the setting being absent is not evidence of anything, so it
+# fails with that reason instead of passing over an assertion it cannot make.
+auto_login=$(defaults read "$loginwindow" autoLoginUser 2>/dev/null)
+auto_login_status=$?
+if [[ "$auto_login_status" -ne 0 ]] && ! defaults read "$loginwindow" >/dev/null 2>&1; then
+  flunk "could not read the login window's autoLoginUser (defaults could not read ${loginwindow})"
+elif [[ -n "$auto_login" ]]; then
+  filevault=$(fdesetup isactive 2>/dev/null)
+  filevault_status=$?
+  case "$filevault" in
+    true)
+      flunk "the login window signs in '$auto_login' at boot (FileVault is on, so the disk is locked and no session starts until someone unlocks it)"
+      ;;
+    false)
+      pass "the login window signs in '$auto_login' at boot"
+      ;;
+    *)
+      flunk "could not determine whether FileVault is active (fdesetup exited ${filevault_status})"
+      ;;
+  esac
   # Obfuscated is not encrypted, so a readable copy of this file is a readable
   # password; root-owned mode 0600 is the only mode that is not a credential leak.
   if [[ -f "$kcpassword" ]]; then

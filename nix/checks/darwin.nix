@@ -151,8 +151,11 @@ let
     # against, and `crew-sandbox check headless` reports what the machine applied.
     "the module sets no power settings" =
       config.power.sleep.computer == null
+      && config.power.sleep.display == null
       && config.power.sleep.harddisk == null
-      && config.power.restartAfterPowerFailure == null;
+      && config.power.sleep.allowSleepByPowerButton == null
+      && config.power.restartAfterPowerFailure == null
+      && config.power.restartAfterFreeze == null;
     "the module sets no automatic sign-in" = config.system.defaults.loginwindow.autoLoginUser == null;
 
     # Disabling the module leaves launchd untouched.

@@ -97,28 +97,17 @@ fails to spawn without a useful error.
 Phase 0 asks for a machine that comes back on its own: never asleep, back after a power
 cut, reachable over SSH with keys only, and signed in at boot so the services start
 without a person. None of that is a setting this repository owns. It belongs to
-[`github:kunchenguid/headless`](https://github.com/kunchenguid/headless):
+[`github:kunchenguid/headless`](https://github.com/kunchenguid/headless): a skill for the
+one-off work a machine needs at the start, and `darwinModules.headless` for steady state.
+That flake's own README is the contract for what they install and which options they
+take, so this page does not repeat it.
 
-- its **skill** does the one-off work a machine needs at the start - the admin account,
-  Remote Login, the key that may sign in, FileVault, and the first `/etc/kcpassword` for
-  automatic sign-in. That step needs the admin password, and the skill reads it from the
-  operator's secret store without putting it on a command line or in a log;
-- its **`darwinModules.headless`** is the steady state, applied by `darwin-rebuild switch`
-  like any other nix-darwin setting: `power.sleep` for the machine and its disks,
-  `pmset -a autorestart 1` after a power cut, a key-only `sshd` drop-in, and the login
-  window's `autoLoginUser`.
-
-A consumer adds the flake input and imports that module. Both inputs are pinned by commit,
-so following the headless work is a reviewed change rather than a rebuild that drifts:
+Add it as a pinned flake input and import `darwinModules.headless` beside this module:
 
 ```nix
 {
   inputs = {
     headless.url = "github:kunchenguid/headless/<commit>";
-    # The module disables nix-darwin's /Applications step and sets
-    # system.primaryUser, so it wants this configuration's nix-darwin, not a
-    # second copy with its own nixpkgs.
-    headless.inputs.nix-darwin.follows = "nix-darwin";
   };
 
   outputs = { headless, nix-darwin, crew-sandbox, ... }: {
@@ -127,10 +116,8 @@ so following the headless work is a reviewed change rather than a rebuild that d
         headless.darwinModules.headless
         crew-sandbox.darwinModules.default
         {
-          headless = {
-            user = "you";                                  # the account it signs in as
-            sshKeys = [ "ssh-ed25519 AAAA... you@laptop" ];  # key-only SSH needs one
-          };
+          # The headless module's own options, and any `follows` declarations it
+          # asks for, are in its README.
           system.primaryUser = "you";
           services.crew-sandbox = {
             enable = true;
@@ -152,13 +139,13 @@ and nobody can tell which definition they are looking at.
 
 ### FileVault, and what automatic sign-in trades away
 
-The headless module states the tradeoff: automatic sign-in needs FileVault **off**. With
-FileVault on, the volume is locked at boot and no login session starts before someone
-types the disk password at the machine, so `autoLoginUser` and `/etc/kcpassword` buy
-nothing - the module warns about exactly this. A machine that holds personal data
-therefore prefers to keep FileVault on and take the boot-time route instead: the services
-start after a manual unlock, and the machine does not come back unattended. Which of the
-two a given Mac takes is the operator's decision; neither flake picks it silently.
+Automatic sign-in needs FileVault **off**: with FileVault on, the volume is locked at
+boot and no login session starts before someone types the disk password at the machine,
+so a stored login password buys nothing. A machine that holds personal data therefore
+prefers to keep FileVault on and take the boot-time route instead: the services start
+after a manual unlock, and the machine does not come back unattended. `crew-sandbox check
+headless` reports which of the two a machine is set to; choosing between them is the
+operator's decision.
 
 ### What the readiness gate reports
 
@@ -169,7 +156,7 @@ reports on this machine rather than on a stand-in one:
 | Read | Assertion |
 | --- | --- |
 | `pmset -g custom`, `pmset -g` | the machine and its disks never sleep on an idle timer, and the machine restarts after a power failure |
-| `/etc/ssh/sshd_config` and its drop-ins, in the order sshd reads them | `PasswordAuthentication` and `KbdInteractiveAuthentication` are off, so SSH takes keys only |
+| `/etc/ssh/sshd_config` and its drop-ins, nested `Include`s included, in the order sshd reads them | `PasswordAuthentication` and `KbdInteractiveAuthentication` (older hosts name it `ChallengeResponseAuthentication`) are off, so SSH takes keys only |
 | `defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser`, `fdesetup isactive` | who the login window signs in, and whether FileVault would stop that session from starting |
 | `/etc/kcpassword` | the stored password is there, root-owned and mode 0600, and is gone when automatic sign-in is off |
 | `launchctl print gui/$(id -u)/org.nixos.crew-sandbox-proxy` and `.../org.nixos.crew-sandbox-broker` | this repository's two services are loaded in the login session |
