@@ -254,10 +254,10 @@ on tmpfs and treating a failed copy as a named tampering failure.
   `system.defaults.loginwindow.autoLoginUser`, and `checks.darwin` asserts it writes
   neither. Automatic sign-in needs FileVault off, so a machine that holds personal data
   prefers the boot-time-service route with a manual unlock; choosing between the two is
-  the operator's decision, and no policy change here makes it. `crew-sandbox check headless` reports what the machine is
-  actually set to, including those settings and the two services; it sets nothing and
-  does not prove the machine survives a power cut, which stays a step someone runs by
-  hand.
+  the operator's decision, and no policy change here makes it. `crew-sandbox check
+  headless` reports what the machine is actually set to, including those settings and the
+  two services; it sets nothing and does not prove the machine survives a power cut,
+  which stays a step someone runs by hand.
 - **Phase 4's fleet is the consumer's.** The guest module installs no tools and sets
   no git identity. A consumer supplies herdr, firstmate and the rest through
   `extraPackages`, and `crew-sandbox check toolchain --expected-tools …` asserts only

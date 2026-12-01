@@ -13,11 +13,12 @@ be versioned, reviewed and tested on its own.
 the token broker, the egress proxy, the guest's home-manager configuration, the phase gates
 and the nix-darwin host module are here. The guest gates need a running guest and the
 operator's secrets; a phase whose inputs are missing fails with the reason rather than
-reporting a pass. Phase 0's machine settings - never sleep, start after a power loss, key-only SSH,
-automatic sign-in - belong to [`github:kunchenguid/headless`](https://github.com/kunchenguid/headless),
-which a consumer adds as a flake input; `crew-sandbox check headless` reads back what the
-machine is actually set to, together with this repository's two host services. The fleet's
-tools are not here: the guest module is deliberately empty and a consumer supplies them.
+reporting a pass. Phase 0's machine settings - never sleep, start after a power loss,
+key-only SSH, automatic sign-in - belong to
+[`github:kunchenguid/headless`](https://github.com/kunchenguid/headless), which a consumer
+adds as a flake input; `crew-sandbox check headless` reads back what the machine is
+actually set to, together with this repository's two host services. The fleet's tools are
+not here: the guest module is deliberately empty and a consumer supplies them.
 
 ## Why the boundary exists
 
