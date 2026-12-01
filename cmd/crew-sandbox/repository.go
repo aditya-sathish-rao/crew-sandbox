@@ -436,15 +436,16 @@ if [ -d "$work/.git" ]; then
 else
   git -c credential.helper="$helper" clone --quiet "https://github.com/$repo.git" "$work"
 fi
+# A branch this clone published and origin no longer has was merged and had its head
+# branch deleted, or dropped on purpose. Publishing it again would resurrect work origin
+# already closed and offer a pull request that cannot open. It is the clone's record of
+# the push that answers this, not refs/heads: the agent can rename or delete its branch.
+if [ "$pushed" = "$branch" ] &&
+   ! git -C "$work" rev-parse --verify --quiet "$origin_ref" >/dev/null; then
+  refuse "origin no longer has $branch, so the task's work is already merged or its branch was deleted upstream; run with a new task id to continue, and if you still need what is in the guest's clone at $work, start a new task whose command copies it out and commits it, because the guest holds no credential between runs"
+fi
 if git -C "$work" rev-parse --verify --quiet "$ref" >/dev/null; then
   exists=1
-  # A branch this run published and origin no longer has was merged and had its head
-  # branch deleted, or dropped on purpose. Publishing it again would resurrect work
-  # origin already closed and offer a pull request that cannot open.
-  if [ "$pushed" = "$branch" ] &&
-     ! git -C "$work" rev-parse --verify --quiet "$origin_ref" >/dev/null; then
-    refuse "origin no longer has $branch, so the task's work is already merged or its branch was deleted upstream; run with a new task id to continue, and if you still need what is in the guest's clone at $work, attach with 'crew-sandbox attach' and push it from there"
-  fi
   # What origin holds now is the starting point: a branch that only moved ahead is
   # taken as it is, and one that also holds commits this clone does not is refused
   # instead of replaced by a push.

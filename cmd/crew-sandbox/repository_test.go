@@ -1511,18 +1511,34 @@ func TestPrepareScriptRefusesToRecreateABranchOriginDeleted(t *testing.T) {
 	// The operator merges the pull request, and GitHub deletes the head branch.
 	gitIn(t, gitBin, origin, "update-ref", "-d", "refs/heads/agent/task-1")
 
-	out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1")
-	if err == nil {
-		t.Fatalf("prepareScript recreated a branch origin deleted: %s", out)
-	}
-	for _, want := range []string{"origin no longer has agent/task-1", "already merged", "new task id", "crew-sandbox attach"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("the refusal does not say %q: %s", want, out)
+	refusal := func() string {
+		t.Helper()
+		out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1")
+		if err == nil {
+			t.Fatalf("prepareScript recreated a branch origin deleted: %s", out)
 		}
+		for _, want := range []string{
+			"origin no longer has agent/task-1",
+			"already merged",
+			"new task id",
+			"copies it out and commits it",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("the refusal does not say %q: %s", want, out)
+			}
+		}
+		return out
 	}
+	refusal()
 	if put, err := exec.Command(gitBin, "-C", origin, "rev-parse", "--verify", "--quiet", "refs/heads/agent/task-1").CombinedOutput(); err == nil {
 		t.Fatalf("origin has agent/task-1 again at %s", put)
 	}
+
+	// The agent can rename or delete its own branch, which leaves no local ref for the
+	// guard to hang on: the clone's record of the push is what answers it.
+	gitIn(t, gitBin, work, "switch", "--quiet", "--detach")
+	gitIn(t, gitBin, work, "branch", "--quiet", "--delete", "agent/task-1")
+	refusal()
 
 	// A clone whose branch was never published is still reusable.
 	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-2"); err != nil {
