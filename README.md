@@ -11,10 +11,14 @@ be versioned, reviewed and tested on its own.
 
 **Status: core, guest config, gates and host module ported.** The CLI, the VM definition,
 the token broker, the egress proxy, the guest's home-manager configuration, the phase gates
-and the nix-darwin host module are here. The gates need a running guest and the operator's
-secrets; a phase whose inputs are missing fails with the reason rather than reporting a
-pass. Phase 0's never-sleep and power settings and the fleet's tools are not: the guest
-module is deliberately empty and a consumer supplies the fleet.
+and the nix-darwin host module are here. The guest gates need a running guest and the
+operator's secrets; a phase whose inputs are missing fails with the reason rather than
+reporting a pass. Phase 0's machine settings - never sleep, start after a power loss,
+key-only SSH, automatic sign-in - belong to
+[`github:kunchenguid/headless`](https://github.com/kunchenguid/headless), which a consumer
+adds as a flake input; `crew-sandbox check headless` reads back what the machine is
+actually set to, together with this repository's two host services. The fleet's tools are
+not here: the guest module is deliberately empty and a consumer supplies them.
 
 ## Why the boundary exists
 
@@ -116,10 +120,18 @@ agents**, which is the one shape the vault's policy allows:
 They run at login, as you, so the vault's approval prompt lands on a desktop where a
 human can answer it. A system daemon cannot do this: it starts before login, and the
 vault answers a keyless, unattended call with "human approval required". The trade is
-explicit — a Mac that reboots unattended has no egress proxy until someone logs in. See
-[`docs/darwin-module.md`](docs/darwin-module.md) for the measurement behind that choice,
-and [`docs/darwin-authority-shape.md`](docs/darwin-authority-shape.md) for the comparison
-against a system daemon and against starting the services on demand.
+explicit — a Mac that reboots unattended has no egress proxy until someone logs in,
+unless automatic sign-in brings a session up. That is not a setting this repository
+owns: a consumer adds [`github:kunchenguid/headless`](https://github.com/kunchenguid/headless)
+as a flake input and imports its `darwinModules.headless`, which applies the machine's
+power, restart, SSH and sign-in settings, and this module must not manage them alongside
+it. See [`docs/darwin-module.md`](docs/darwin-module.md) for the measurement behind that
+choice, the headless split and the FileVault tradeoff, and
+[`docs/darwin-authority-shape.md`](docs/darwin-authority-shape.md) for the comparison
+against a system daemon and against starting the services on demand. The plan that put
+this host work in Phase 0, with the decisions this project makes around that flake (pin
+by commit, a supervised run outside the sandbox, the FileVault trade), is
+[`docs/run-crew-on-headless-mac.md`](docs/run-crew-on-headless-mac.md).
 
 The gateway's token is what a client presents to it; the model key is what the gateway
 presents upstream. By default the token is read from `/etc/crew-model-token` inside the
@@ -204,7 +216,11 @@ $ crew-sandbox check proxy      # the allowlist names hosts, not addresses
 $ crew-sandbox check model      # the key stays on the host
 $ crew-sandbox check broker     # one repo, one token, revoked at teardown
 $ crew-sandbox check redteam    # the adversary: seven ways out, all must fail
-$ crew-sandbox check all        # every phase in one process
+$ crew-sandbox check headless   # what the host is set to: no idle sleep, restart after
+                                # a power cut where the hardware exposes it, SSH serving
+                                # with keys only, automatic sign-in, and the two services
+                                # loaded (no guest needed)
+$ crew-sandbox check all        # every phase except headless, in one process
 ```
 
 The gate is told what it cannot know, because none of it belongs to this repository:
@@ -221,6 +237,15 @@ $ crew-sandbox check all \
 named by `--model-key-env`, and `broker` needs `--app-id` and `--other-repo`. A phase
 whose input is missing fails with the reason instead of passing over an assertion it
 could not make.
+
+`check headless` is different: it reports the host's own settings, needs no guest, takes
+no input, and is therefore not part of `check all`. It reads the machine's real paths and
+sets nothing - most of what it reports belongs to `github:kunchenguid/headless`, and the
+two loaded services are this repository's. A green run there says what the machine is set
+to; it does not prove the machine survives a power cut, which stays a test someone runs by
+hand. Where this Mac's hardware does not expose a power setting - `autorestart` on Apple
+Silicon, for example - the gate prints `N/A` for that line instead of failing a setting the
+machine cannot have.
 
 `check redteam` runs a script that attacks the boundary the way a prompt-injected agent
 would — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted
@@ -244,11 +269,13 @@ run prints. With one expected tool and every input supplied, `check all` prints 
 | `model` | 22 | `--model-upstream`, the model key in the vault, and an applied guest configuration |
 | `broker` | 15 | `--app-id`, `--other-repo`, and the App private key in the vault |
 | `redteam` | 7 | a running guest; one line per attack, `BLOCKED` or `SKIP` |
+| `headless` | 7, or 8 when automatic sign-in is on | the host itself, after `darwin-rebuild switch`; no guest |
 
 `model` is 22 rather than 12 because it re-runs the nine allowlist assertions through the
 keyed proxy: a run that proved the key stays home while the allowlist was wrong would
 report a boundary that does not exist. `toolchain` counts what the operator names, so its
-total is theirs.
+total is theirs. A power setting the hardware does not expose still prints one line, marked
+`N/A` rather than failed.
 
 ### A recorded run
 
@@ -256,7 +283,9 @@ Against this repository's guests on 2026-11-23 (aarch64), with `/tmp/test-repo` 
 read-only. `guest` and `redteam` ran on the `crew-sandbox` guest; `model` ran on the older
 `crew` guest, whose existing home-manager generation already carried `pi` (its
 `models.json` was pointed at the new 3130 gateway port and the 3130 firewall rule was
-added to match the current `lima.yaml`). `broker` is a host-only phase.
+added to match the current `lima.yaml`). `broker` is a host-only phase. `headless` is not
+in this transcript: it reports the host's own settings, and the machine that ran these
+gates has not been set up as a headless host yet.
 
 ```console
 $ crew-sandbox check guest --workspace /tmp/test-repo
@@ -370,8 +399,8 @@ $ crew-sandbox broker --selftest   # JWT signing against the configured key
 
 ### Where the gates run
 
-The gates run on the operator's machine, against the operator's guest. They are not wired
-into CI, and a self-hosted runner is not worth it yet, for three reasons:
+The guest gates run on the operator's machine, against the operator's guest. They are not
+wired into CI, and a self-hosted runner is not worth it yet, for three reasons:
 
 - **No hosted runner can run them.** The guest is `vmType: vz`, which is Apple's
   Virtualization.framework, and a GitHub-hosted macOS runner is itself a machine virtualized

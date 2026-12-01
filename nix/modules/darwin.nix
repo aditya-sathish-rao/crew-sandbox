@@ -22,8 +22,24 @@
 # job. A `LaunchDaemon` would run as root before login and simply fail.
 #
 # The cost is stated rather than hidden: the services start at login, so a Mac
-# that reboots unattended has no egress proxy until someone logs in. That is
-# cheaper than a daemon holding a key nobody approved.
+# that reboots unattended has no egress proxy until someone logs in, unless
+# automatic sign-in brings a session up. That is cheaper than a daemon holding a
+# key nobody approved.
+#
+# ## The machine's own settings are another flake's business
+#
+# Making the host survive an unattended reboot - never sleep, start after a power
+# loss, key-only SSH, automatic sign-in - belongs to `github:kunchenguid/headless`:
+# its skill for the one-off admin and key steps, and its `darwinModules.headless`
+# for steady state. This module writes none of those settings, and deliberately
+# does not offer an option that would let a consumer set them through it. Two
+# owners for one setting means whichever `darwin-rebuild` ran last wins, so exactly
+# one flake names each value; `checks.darwin` asserts this one sets no `power.*`
+# option and no `system.defaults.loginwindow.autoLoginUser`.
+#
+# `crew-sandbox check headless` reads the machine back and reports those settings
+# alongside the two services, so a host that was configured differently is visible
+# instead of assumed. `docs/darwin-module.md` has the consumer's side.
 #
 # `system.primaryUser` must be set in the consuming configuration: nix-darwin
 # requires it for `launchd.user.agents`, and it is the user the agents run as.
@@ -279,6 +295,10 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    # No `power.*` and no `system.defaults.loginwindow.autoLoginUser`:
+    # `github:kunchenguid/headless` owns those, and a second definition here would
+    # silently win or silently lose depending on which rebuild ran last.
+
     # launchd creates the log file but not the directory above it, and a job whose
     # StandardOutPath parent is missing fails to spawn with no useful error. The
     # directory is declared here rather than left to the operator.

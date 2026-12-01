@@ -56,13 +56,18 @@ usage: crew-sandbox check <phase>
   model      the model key stays on the host, through a keyed proxy
   broker     one repo, one token, revocable, and the default branch refuses it
   redteam    the adversary: seven ways out, all of which must fail
-  all        every phase above, in one run
+  headless   what the host is actually set to - sleep, restart after a power
+             cut where the hardware exposes it, key-only SSH, automatic
+             sign-in - and whether this repository's two services are loaded
+             in the login session (host only; it needs no guest, and `all`
+             skips it)
+  all        every phase above except headless, in one run
 EOF
 }
 
 phase=${1:-guest}
 case "$phase" in
-  guest | root | toolchain | proxy | model | broker | redteam | all) ;;
+  guest | root | toolchain | proxy | model | broker | redteam | headless | all) ;;
   -h | --help)
     usage
     exit 0
@@ -604,6 +609,18 @@ phase_redteam() {
   return "$rc"
 }
 
+# phase_headless: the host's own readiness, read back without changing anything.
+# Most of what it reports belongs to `github:kunchenguid/headless`; the two
+# services belong to this repository. It needs no VM, so it is deliberately not
+# part of `all`: a host can run every boundary gate without being configured as a
+# crew host, and `all` should not start failing for a configuration it never
+# claimed to own. Run it after `darwin-rebuild switch`, once per host.
+phase_headless() {
+  require_host_tools pmset defaults fdesetup launchctl || return 1
+  printf '\nphase 0: the headless host\n'
+  bash "$self_dir/headless.sh"
+}
+
 # Each phase is named literally rather than dispatched through a variable so the
 # linter can see each call, and a typo'd phase name fails here instead of in the
 # guest.
@@ -621,6 +638,7 @@ case "$phase" in
   model) phase_model || status=1 ;;
   broker) phase_broker || status=1 ;;
   redteam) phase_redteam || status=1 ;;
+  headless) phase_headless || status=1 ;;
   all)
     phase_guest || status=1
     phase_root || status=1
