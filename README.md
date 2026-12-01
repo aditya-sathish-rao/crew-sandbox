@@ -213,8 +213,8 @@ $ crew-sandbox check model      # the key stays on the host
 $ crew-sandbox check broker     # one repo, one token, revoked at teardown
 $ crew-sandbox check redteam    # the adversary: seven ways out, all must fail
 $ crew-sandbox check headless   # what the host is set to: no idle sleep, restart after
-                                # a power cut, key-only SSH, automatic sign-in, and the
-                                # two services loaded (no guest needed)
+                                # a power cut, SSH serving with keys only, automatic sign-in,
+                                # and the two services loaded (no guest needed)
 $ crew-sandbox check all        # every phase except headless, in one process
 ```
 

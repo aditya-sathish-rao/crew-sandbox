@@ -64,8 +64,8 @@ what launchd would actually be given, because a misspelled option or a bad
 `ProgramArguments` type stays invisible until someone runs `darwin-rebuild`:
 
 - a user agent is registered, and no `crew-sandbox` launch daemon is
-- the agents carry nix-darwin's `launchd.labelPrefix`, which is the label
-  `crew-sandbox check headless` asks launchd for
+- the agents carry nix-darwin's default `launchd.labelPrefix` (`org.nixos`), which is
+  the label `crew-sandbox check headless` asks launchd for
 - `RunAtLoad`, and `KeepAlive.SuccessfulExit = false` (restart on failure only)
 - the provider and the key's Secret Name reach the proxy as flags, not baked in
 - the App ID and port reach the broker, on its own listener

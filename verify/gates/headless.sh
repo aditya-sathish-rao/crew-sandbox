@@ -4,9 +4,9 @@
 # The machine's own settings - never sleep, start after a power loss, key-only
 # SSH, automatic sign-in - belong to `github:kunchenguid/headless` and its
 # `darwinModules.headless`, not to this repository. This is the readback half of
-# that split: it sets none of them, needs no root and no secret, and reads only
-# the paths macOS itself uses, so it reports on this machine rather than on a
-# stand-in one and cannot disagree with what the next boot will do.
+# that split: it sets none of them, needs no root and no secret, and reads the
+# configuration and services macOS itself uses, so it reports on this machine
+# rather than on a stand-in one and cannot disagree with what the next boot will do.
 #
 # The two crew-sandbox services are this repository's own: a login session that
 # did not load them has no egress proxy and no token broker, whatever the rest of
@@ -32,9 +32,10 @@ kcpassword=/etc/kcpassword
 sshd_config=/etc/ssh/sshd_config
 sshd_auth=$(dirname -- "${BASH_SOURCE[0]}")/sshd-auth.sh
 
-# nix-darwin's `launchd.labelPrefix`, which this repository's module does not
-# override, so these are the labels launchd holds the two agents under. The bare
-# attrset name is not the label, and `launchctl print` for it reports nothing.
+# nix-darwin's default `launchd.labelPrefix`, which this repository's module does
+# not override and `checks.darwin` asserts. A consumer that sets a different
+# `launchd.labelPrefix` must change this constant too. The bare attrset name is not
+# the label, and `launchctl print` for it reports nothing.
 label_prefix=org.nixos
 
 # Without these there is nothing to read, and every assertion below would fail for
@@ -84,21 +85,41 @@ file_owner() {
   stat -c '%U' "$1" 2>/dev/null || stat -f '%Su' "$1" 2>/dev/null || echo unreadable
 }
 
-# sshd-auth.sh reads what sshd reads - drop-ins, nested Includes, the deprecated
-# spelling of the keyboard-interactive option - and reports the global value of
-# each password keyword plus any Match-block value that turns one back on. A
-# configuration it cannot read in full is not evidence of anything, so it fails
-# instead of reporting the part it managed to parse.
+# The sshd configuration is read twice. sshd-auth.sh is the parser: it reads what
+# sshd reads and is the only source that can report a Match block turning a
+# password back on, which `sshd -T` resolves only for a connection it is told
+# about. `sshd -T` is preferred for the effective values because it is the daemon
+# itself; it needs a host key, so an ephemeral one is made in a temp directory.
+# When `sshd -T` cannot run, the parser supplies the values too, and the verdict
+# says which source it used. A read that fails is a failure, not a partial answer.
 sshd_settings=""
 if sshd_settings=$(bash "$sshd_auth" "$sshd_config"); then
   sshd_read=1
 else
   sshd_read=0
-  flunk "could not read the sshd configuration sshd would apply (${sshd_config} or an Include it names)"
+  flunk "SSH serves public keys only (could not read the sshd configuration sshd would apply, ${sshd_config} or an Include it names)"
+fi
+
+sshd_t=""
+sshd_t_failed=0
+if [[ "$sshd_read" -eq 1 ]] && command -v ssh-keygen >/dev/null 2>&1 && [[ -x /usr/sbin/sshd ]]; then
+  sshd_key=$(mktemp -d 2>/dev/null) || sshd_key=""
+  if [[ -n "$sshd_key" ]] && ssh-keygen -q -t ed25519 -N '' -f "$sshd_key/hostkey" >/dev/null 2>&1; then
+    sshd_t=$(/usr/sbin/sshd -T -f "$sshd_config" -h "$sshd_key/hostkey" 2>/dev/null)
+    if [[ $? -ne 0 || -z "$sshd_t" ]]; then
+      sshd_t=""
+      sshd_t_failed=1
+    fi
+  fi
+  [[ -n "$sshd_key" ]] && rm -rf "$sshd_key"
 fi
 
 sshd_value() {
   printf '%s\n' "$sshd_settings" | awk -v key="$1" '$1 == "global" && $2 == key { print $3; exit }'
+}
+
+sshd_t_value() {
+  printf '%s\n' "$sshd_t" | awk -v key="$1" 'tolower($1) == key { print tolower($2); exit }'
 }
 
 idle=$(pmset_values sleep)
@@ -132,21 +153,42 @@ fi
 # names neither is a machine that still accepts a password. A Match block overrides
 # the global section for the connections that satisfy it, and which clients those
 # are is not something this gate can know, so any Match block that can turn either
-# keyword on means the keys-only verdict does not print.
+# keyword on means the keys-only verdict does not print. The same line carries
+# whether sshd is serving: a keys-only configuration on a machine with Remote Login
+# off is not a reachable SSH host.
 if [[ "$sshd_read" -eq 1 ]]; then
-  password_auth=$(sshd_value passwordauthentication)
-  password_auth=${password_auth:-yes}
-  kbd_auth=$(sshd_value kbdinteractiveauthentication)
-  kbd_auth=${kbd_auth:-yes}
-  match_auth=$(printf '%s\n' "$sshd_settings" | awk '$1 == "match" { print $2 "=" $3 }')
-  if [[ "$password_auth" == "no" && "$kbd_auth" == "no" && -z "$match_auth" ]]; then
-    pass "SSH takes public keys only (no password or keyboard-interactive sign-in)"
+  if [[ "$sshd_t_failed" -eq 1 ]]; then
+    flunk "SSH serves public keys only (could not read the sshd configuration through sshd -T, ${sshd_config})"
   else
-    reason="PasswordAuthentication is '${password_auth}', KbdInteractiveAuthentication is '${kbd_auth}'"
-    if [[ -n "$match_auth" ]]; then
-      reason="${reason}, and a Match block sets ${match_auth//$'\n'/, }"
+    if [[ -n "$sshd_t" ]]; then
+      password_auth=$(sshd_t_value passwordauthentication)
+      kbd_auth=$(sshd_t_value kbdinteractiveauthentication)
+      sshd_source="sshd -T"
     fi
-    flunk "SSH takes public keys only ($reason)"
+    if [[ -z "${password_auth:-}" || -z "${kbd_auth:-}" ]]; then
+      password_auth=$(sshd_value passwordauthentication)
+      kbd_auth=$(sshd_value kbdinteractiveauthentication)
+      sshd_source="sshd_config"
+    fi
+    password_auth=${password_auth:-yes}
+    kbd_auth=${kbd_auth:-yes}
+    match_auth=$(printf '%s\n' "$sshd_settings" | awk '$1 == "match" { print $2 "=" $3 }')
+
+    reason=""
+    if ! launchctl print system/com.openssh.sshd >/dev/null 2>&1; then
+      reason="Remote Login is off or launchctl could not read system/com.openssh.sshd"
+    fi
+    if [[ "$password_auth" != "no" || "$kbd_auth" != "no" ]]; then
+      reason="${reason:+${reason}; }PasswordAuthentication is '${password_auth}', KbdInteractiveAuthentication is '${kbd_auth}'"
+    fi
+    if [[ -n "$match_auth" ]]; then
+      reason="${reason:+${reason}; }a Match block sets ${match_auth//$'\n'/, }"
+    fi
+    if [[ -z "$reason" ]]; then
+      pass "SSH serves public keys only (Remote Login is on; no password or keyboard-interactive sign-in, effective values from ${sshd_source})"
+    else
+      flunk "SSH serves public keys only ($reason; effective values from ${sshd_source})"
+    fi
   fi
 fi
 

@@ -130,6 +130,11 @@ func TestSshdAuthReadsWhatSshdReads(t *testing.T) {
 			want:   []string{"global kbdinteractiveauthentication no", "global passwordauthentication no", "match passwordauthentication yes"},
 		},
 		{
+			name:   "the deprecated spelling inside a Match block still overrides",
+			config: "PasswordAuthentication no\nKbdInteractiveAuthentication no\nMatch User backup\nChallengeResponseAuthentication yes\n",
+			want:   []string{"global kbdinteractiveauthentication no", "global passwordauthentication no", "match kbdinteractiveauthentication yes"},
+		},
+		{
 			name:   "a Match block that only turns things off is not an override",
 			config: "PasswordAuthentication yes\nMatch User backup\nPasswordAuthentication no\n",
 			want:   []string{"global passwordauthentication yes"},
