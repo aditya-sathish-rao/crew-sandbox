@@ -245,18 +245,27 @@ func installCredential(g lima.Guest, task, token string) error {
 // already there and switches back to its branch, so earlier work is not thrown away.
 func prepareClone(g lima.Guest, repo, task string) (string, error) {
 	out, err := guestShell(g, true, prepareScript, repo, task)
-	if err != nil {
-		return "", fmt.Errorf("run: the guest could not clone %s: %w", repo, err)
-	}
-	// The path comes back on a marked line rather than as the whole of stdout: the
-	// scripts run in a login shell, and anything a profile prints to stdout would
-	// otherwise become the directory the command runs in.
-	const marker = "crew-work-path="
-	work := ""
+	// The path and a refusal each come back on a marked line rather than as the whole of
+	// stdout: the scripts run in a login shell, and anything a profile prints to stdout
+	// would otherwise become the directory the command runs in.
+	const (
+		workMarker    = "crew-work-path="
+		refusalMarker = "crew-refusal="
+	)
+	work, refusal := "", ""
 	for _, line := range strings.Split(out, "\n") {
-		if path, ok := strings.CutPrefix(strings.TrimSpace(line), marker); ok {
+		line = strings.TrimSpace(line)
+		if msg, ok := strings.CutPrefix(line, refusalMarker); ok {
+			refusal = msg
+		} else if path, ok := strings.CutPrefix(line, workMarker); ok {
 			work = path
 		}
+	}
+	if refusal != "" {
+		return "", fmt.Errorf("run: %s", refusal)
+	}
+	if err != nil {
+		return "", fmt.Errorf("run: the guest could not clone %s: %w", repo, err)
 	}
 	if work == "" {
 		return "", fmt.Errorf("run: the guest did not report the clone's path in %q", strings.TrimSpace(out))
@@ -354,43 +363,61 @@ chmod "$3" "$dir/$2"
 `
 
 // prepareScript makes the work area a clone on the task's branch. $1 is OWNER/NAME
-// and $2 the task id.
+// and $2 the task id. A refusal it makes on purpose goes back on a marked line, so the
+// run can report it as the decision it is rather than as a git failure.
 const prepareScript = `set -eu
 repo=$1
 task=$2
 work="$HOME/work/$task"
 helper="$HOME/.crew/$task/credential.sh"
 branch="agent/$task"
+ref="refs/heads/$branch"
+origin_ref="refs/remotes/origin/$branch"
+refuse() { printf 'crew-refusal=%s\n' "$*"; exit 1; }
 mkdir -p "$HOME/work"
+exists=0
+behind=""
+head=""
 if [ -d "$work/.git" ]; then
   url=$(git -C "$work" config --get remote.origin.url || true)
   if [ "$url" != "https://github.com/$repo.git" ]; then
-    printf 'the clone in %s is of %s, not %s: a task id names one work area and one branch, so run %s with a new task id\n' "$work" "${url:-no repository}" "$repo" "$repo" >&2
-    exit 1
+    refuse "the clone in $work is of ${url:-no repository}, not $repo: a task id names one work area and one branch, so run $repo with a new task id"
   fi
   git -C "$work" -c credential.helper="$helper" fetch --prune --quiet origin
+  head=$(git -C "$work" symbolic-ref --quiet HEAD || true)
 else
   git -c credential.helper="$helper" clone --quiet "https://github.com/$repo.git" "$work"
 fi
-if git -C "$work" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
-  git -C "$work" switch --quiet "$branch"
-  # What origin holds now is the starting point: a branch that only moved ahead is taken
-  # as it is, and one that also holds commits this clone does not is refused instead of
-  # replaced by a push.
-  if git -C "$work" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null &&
-     ! git -C "$work" merge-base --is-ancestor "refs/remotes/origin/$branch" "$branch"; then
-    if git -C "$work" merge-base --is-ancestor "$branch" "refs/remotes/origin/$branch"; then
-      git -C "$work" merge --ff-only --quiet "refs/remotes/origin/$branch"
+if git -C "$work" rev-parse --verify --quiet "$ref" >/dev/null; then
+  exists=1
+  # What origin holds now is the starting point: a branch that only moved ahead is
+  # taken as it is, and one that also holds commits this clone does not is refused
+  # instead of replaced by a push.
+  if git -C "$work" rev-parse --verify --quiet "$origin_ref" >/dev/null &&
+     ! git -C "$work" merge-base --is-ancestor "$origin_ref" "$ref"; then
+    if git -C "$work" merge-base --is-ancestor "$ref" "$origin_ref"; then
+      behind=$origin_ref
     else
-      printf 'origin has commits on %s that this clone does not, so publishing it would discard them; run with a new task id, or move %s on origin first\n' "$branch" "$branch" >&2
-      exit 1
+      refuse "origin has commits on $branch that this clone does not, so publishing it would discard them; run with a new task id, or move $branch on origin first"
     fi
   fi
-else
-  if git -C "$work" rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
-    printf 'origin already has %s and this clone does not, so creating it here would replace the branch on origin with work that does not contain what was pushed; reuse the guest clone that holds it, or run with a new task id\n' "$branch" >&2
-    exit 1
+elif git -C "$work" rev-parse --verify --quiet "$origin_ref" >/dev/null; then
+  refuse "origin already has $branch and this clone does not, so creating it here would replace the branch on origin with work that does not contain what was pushed; reuse the guest clone that holds it, or run with a new task id"
+fi
+# Uncommitted work is the agent's, so it is never stashed or thrown away: when the branch
+# switch or the fast-forward would have to write over it, the run stops and names it.
+if [ "$exists" -eq 1 ] && { [ "$head" != "$ref" ] || [ -n "$behind" ]; }; then
+  dirty=$(git -C "$work" status --porcelain | cut -c4- | tr '\n' ' ' || true)
+  if [ -n "$dirty" ]; then
+    refuse "the clone in $work has uncommitted changes (${dirty% }) and moving it to $branch would overwrite them; commit or discard them in the guest, then run the task again"
   fi
+fi
+if [ "$exists" -eq 1 ]; then
+  git -C "$work" switch --quiet "$branch"
+  if [ -n "$behind" ]; then
+    git -C "$work" merge --ff-only --quiet "$behind"
+  fi
+else
   git -C "$work" switch --quiet --create "$branch"
 fi
 printf 'crew-work-path=%s\n' "$work"

@@ -97,8 +97,9 @@ crew-sandbox: pushed agent/crew-7f3a1c02 to acme/widget; review it with, in a ho
   gh pr create --head agent/crew-7f3a1c02
 ```
 
-The task id is validated (`[A-Za-z0-9._-]{1,128}`, no `..`, not ending in a dot or
-`.lock`), so it can be used directly as a ref component and a directory name.
+The task id is validated (a letter or digit first, then `[A-Za-z0-9._-]` up to 128
+characters, no `..`, not ending in a dot or `.lock`), so it can be used directly as a ref
+component and a directory name.
 
 `--task NAME` reuses the work area an earlier run of the same task left behind: the
 prepare step fetches into the existing clone and switches back to `agent/<task>`. A task
@@ -109,7 +110,10 @@ when origin's `agent/<task>` has moved ahead, so a re-run carries on from what i
 published, and it refuses when origin's branch also holds a commit the clone does not -
 someone pushed to it, or the agent rewrote its own history - rather than force-replacing
 what is there. The push itself is never forced, and the token still cannot touch the
-default branch.
+default branch. Uncommitted work in the kept clone is never stashed or thrown away: when
+it is in the way of switching back to `agent/<task>` or taking what origin pushed, the
+prepare step refuses and names the files, so the operator has to commit or discard them
+in the guest and run the task again.
 
 These situations stop the run instead of guessing, because only `agent/<task>` leaves
 the guest. If the clone holds commits on another branch, or on a detached HEAD, that

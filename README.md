@@ -87,14 +87,16 @@ What happens, in order:
 is how a run picks up the clone an earlier run of the same task left behind. Publishing
 only ever moves `agent/<task>` forward: the prepare step takes a branch that origin pushed
 ahead as it is, and a clone that does not hold `agent/<task>` while origin already does is
-refused rather than replacing what was pushed. A clone that holds the branch but not what
-origin's copy of it holds is refused for the same reason, since publishing it would drop
-that work; use a new task id, or move the branch on origin first. So is a task's clone
-that is of a different repository, because a task id names one work area as well as one
-branch. `--broker-port` names the broker when it is not listening on 3129.
-One task takes one repository: the token is scoped to a single repository and the work
-leaves as a single branch, so a second `--repository` is refused rather than quietly
-dropped.
+refused rather than replacing what was pushed. A clone that holds the branch and a commit
+origin's copy of it does not is refused for the same reason, since publishing it would
+drop that work; use a new task id, or move the branch on origin first. So is a task's
+clone that is of a different repository, because a task id names one work area as well as
+one branch. Uncommitted work in a kept clone is never stashed or thrown away: when it is
+in the way of switching back to `agent/<task>` or taking what origin pushed, the run
+stops and names the files, so commit or discard them in the guest and run the task again.
+`--broker-port` names the broker when it is not listening on 3129. One task takes one
+repository: the token is scoped to a single repository and the work leaves as a single
+branch, so a second `--repository` is refused rather than quietly dropped.
 
 Repository mode needs a guest created from the current `lima.yaml`, because that is what
 installs `git` and the guest-wide identity a commit needs. A guest that already carries a
@@ -107,7 +109,9 @@ The clone lives on the guest's disk, like everything else the agent produces.
 
 - `crew-sandbox down` stops the VM and revokes the broker's tokens. The disk is kept, so
   the clone and anything uncommitted in it are still there for the next `up` or `run`, and
-  starting the same `--task` again fetches into it and switches back to its branch.
+  starting the same `--task` again fetches into it and switches back to its branch. If
+  those uncommitted changes would be overwritten by that, the run stops and names them
+  rather than discarding them.
 - `crew-sandbox destroy` deletes the VM and its disk. The clone, its history and anything
   unpushed are gone. What was pushed is on the remote under `agent/<task>`.
 

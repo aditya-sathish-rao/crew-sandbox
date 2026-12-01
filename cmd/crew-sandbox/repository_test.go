@@ -807,6 +807,154 @@ func TestPublishingNeverDiscardsCommitsOnTheTaskBranch(t *testing.T) {
 	}
 }
 
+// TestPrepareScriptRefusesADirtyCloneRatherThanOverwritingIt covers the two ways the
+// kept clone has to move underneath uncommitted work: switching back to the task branch,
+// and fast-forwarding to what origin pushed. Neither may go ahead, and neither may reach
+// git's own checkout or merge error: the run names the task and the files, and the work
+// is still there afterwards.
+func TestPrepareScriptRefusesADirtyCloneRatherThanOverwritingIt(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the guest scripts have nothing to talk to")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	installGuestCredential(t, "task-1")
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
+	seed := t.TempDir()
+	gitIn(t, gitBin, seed, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "README.md")
+	gitIn(t, gitBin, seed, "-c", "user.name=seed", "-c", "user.email=seed@example.com", "commit", "--quiet", "-m", "seed")
+	gitIn(t, gitBin, seed, "remote", "add", "origin", origin)
+	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
+	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
+
+	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
+		t.Fatalf("prepareScript failed: %v\n%s", err, out)
+	}
+	work := filepath.Join(home, "work", "task-1")
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("committed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, work, "add", "a.txt")
+	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "a")
+	tip := strings.TrimSpace(gitIn(t, gitBin, work, "rev-parse", "HEAD"))
+	bashScript(t, pushScript, work, "task-1")
+
+	// The clone sits on another branch that holds a different copy of a.txt, so returning
+	// to agent/task-1 is a checkout git would refuse over the uncommitted change.
+	gitIn(t, gitBin, work, "switch", "--quiet", "--create", "side")
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("side\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, work, "add", "a.txt")
+	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "side")
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("agent edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1")
+	if err == nil {
+		t.Fatalf("prepareScript switched over uncommitted changes: %s", out)
+	}
+	if !strings.Contains(out, "crew-refusal=") {
+		t.Fatalf("the refusal is not reported as one: %s", out)
+	}
+	if !strings.Contains(out, "uncommitted changes") || !strings.Contains(out, "a.txt") || !strings.Contains(out, "agent/task-1") {
+		t.Fatalf("the refusal does not name the task and the dirty file: %s", out)
+	}
+	if got, err := os.ReadFile(filepath.Join(work, "a.txt")); err != nil || string(got) != "agent edit\n" {
+		t.Fatalf("the refusal discarded the uncommitted change: %q, %v", got, err)
+	}
+	if branch := strings.TrimSpace(gitIn(t, gitBin, work, "rev-parse", "--abbrev-ref", "HEAD")); branch != "side" {
+		t.Fatalf("prepareScript left the clone on %q, want side", branch)
+	}
+
+	// Origin moved ahead, so prepare would fast-forward, and the worktree is dirty again.
+	gitIn(t, gitBin, work, "checkout", "--quiet", "--", "a.txt")
+	gitIn(t, gitBin, work, "switch", "--quiet", "agent/task-1")
+	reviewer := filepath.Join(t.TempDir(), "reviewer")
+	gitIn(t, gitBin, "", "clone", "--quiet", origin, reviewer)
+	gitIn(t, gitBin, reviewer, "switch", "--quiet", "agent/task-1")
+	if err := os.WriteFile(filepath.Join(reviewer, "a.txt"), []byte("fixup\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, reviewer, "add", "a.txt")
+	gitIn(t, gitBin, reviewer, "-c", "user.name=reviewer", "-c", "user.email=reviewer@example.com", "commit", "--quiet", "-m", "fixup")
+	gitIn(t, gitBin, reviewer, "push", "--quiet", "origin", "agent/task-1")
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("agent edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = bashScriptErr(t, prepareScript, "acme/widget", "task-1")
+	if err == nil {
+		t.Fatalf("prepareScript fast-forwarded over uncommitted changes: %s", out)
+	}
+	if !strings.Contains(out, "uncommitted changes") || !strings.Contains(out, "a.txt") || !strings.Contains(out, "agent/task-1") {
+		t.Fatalf("the refusal does not name the task and the dirty file: %s", out)
+	}
+	if got, err := os.ReadFile(filepath.Join(work, "a.txt")); err != nil || string(got) != "agent edit\n" {
+		t.Fatalf("the refusal discarded the uncommitted change: %q, %v", got, err)
+	}
+	if head := strings.TrimSpace(gitIn(t, gitBin, work, "rev-parse", "HEAD")); head != tip {
+		t.Fatalf("prepareScript moved the clone to %s, want the old tip %s", head, tip)
+	}
+}
+
+// TestPrepareCloneReportsARefusalAsTheRunsOwnDecision covers the wrapper: a refusal
+// prepareScript makes on purpose has to reach the operator as `run: <refusal>`, not as a
+// clone failure with limactl's error around it.
+func TestPrepareCloneReportsARefusalAsTheRunsOwnDecision(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the clone script has nothing to talk to")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	installGuestCredential(t, "task-1")
+	// prepareClone reaches the guest through a login shell, which rebuilds PATH, so the
+	// profile this HOME owns has to keep the real git reachable.
+	profile := "export PATH='" + filepath.Dir(gitBin) + "':\"$PATH\"\n"
+	if err := os.WriteFile(filepath.Join(home, ".profile"), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeLimactl(t, "")
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
+	seed := t.TempDir()
+	gitIn(t, gitBin, seed, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "README.md")
+	gitIn(t, gitBin, seed, "-c", "user.name=seed", "-c", "user.email=seed@example.com", "commit", "--quiet", "-m", "seed")
+	gitIn(t, gitBin, seed, "remote", "add", "origin", origin)
+	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
+	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
+
+	if _, err := prepareClone(lima.Guest{}, "acme/widget", "task-1"); err != nil {
+		t.Fatalf("prepareClone failed: %v", err)
+	}
+	// The same task id against another repository is a refusal the script decides on.
+	_, err = prepareClone(lima.Guest{}, "acme/other", "task-1")
+	if err == nil {
+		t.Fatal("prepareClone worked in another repository's clone")
+	}
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "run: the clone in ") || !strings.Contains(msg, "acme/other") {
+		t.Fatalf("the refusal did not reach the operator as itself: %q", msg)
+	}
+	for _, unwanted := range []string{"could not clone", "limactl", "exit status"} {
+		if strings.Contains(msg, unwanted) {
+			t.Fatalf("the refusal reads as a clone failure (%q in %q)", unwanted, msg)
+		}
+	}
+}
+
 // TestPrepareCloneKeepsTheBranchOnOrigin covers the two ways a reused --task can meet
 // a branch that is already on origin: reuse the clone that holds it, and refuse when
 // the clone does not, rather than creating the branch from the default branch and
