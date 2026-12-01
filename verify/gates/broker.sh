@@ -86,6 +86,37 @@ else
   exit 1
 fi
 
+# A task is one run at a time. A mint that does not present the token the task holds is
+# refused, so a second run cannot take a live run's credential; the run that holds it can
+# replace it, and the superseded token then stops working.
+code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+  -d "{\"task\":\"$task\",\"repo\":\"$repos\"}" "$base/token" 2>/dev/null || echo 000)
+if [[ "$code" == 409 ]]; then
+  pass "a second run cannot mint a token for a task that holds one (409)"
+else
+  flunk "a second run cannot mint a token for a task that holds one (got ${code})"
+fi
+
+replacement=$(curl -sS -m 20 -X POST -H 'content-type: application/json' \
+  -d "{\"task\":\"$task\",\"repo\":\"$repos\",\"supersedes\":\"$token\"}" "$base/token" 2>/dev/null)
+new_token=$(printf '%s' "$replacement" | jq -r '.token // empty')
+if [[ -n "$new_token" && "$new_token" != "$token" ]]; then
+  pass "the run that holds the token can replace it"
+else
+  flunk "the run that holds the token can replace it (got '${new_token}')"
+  exit 1
+fi
+
+code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -H "Authorization: token $token" \
+  https://api.github.com/installation/repositories 2>/dev/null || echo 000)
+if [[ "$code" == 401 ]]; then
+  pass "the superseded token is refused (401)"
+else
+  flunk "the superseded token is refused (got ${code})"
+fi
+# The rest of the gate works with the token the task holds now.
+token="$new_token"
+
 full=$(curl -sS -m 20 -H "Authorization: token $token" \
   https://api.github.com/installation/repositories 2>/dev/null | jq -r '.repositories[0].full_name // empty')
 if [[ -n "$full" ]]; then

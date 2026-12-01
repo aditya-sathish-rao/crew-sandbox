@@ -285,13 +285,8 @@ func publishBranch(g lima.Guest, brokerURL, repo, task, work, credential string)
 	if err != nil {
 		return fmt.Errorf("run: the guest could not tell what %s holds: %w", work, err)
 	}
-	if report := strings.TrimSpace(out); report != "" {
-		// Only the task branch leaves the guest, so work anywhere else would be dropped
-		// without a word once the guest is destroyed. Naming it is the whole point.
-		return fmt.Errorf(
-			"run: %s does not hold everything in %s (%s); commit the work on %s so it can leave the guest",
-			branch, work, strings.ReplaceAll(report, "\n", "; "), branch,
-		)
+	if refusal := unpublishedRefusal(branch, work, out); refusal != nil {
+		return refusal
 	}
 	dirty, err := guestShell(g, false, statusScript, work)
 	if err != nil {
@@ -478,9 +473,12 @@ printf 'crew-work-path=%s\n' "$work"
 const statusScript = `git -C "$1" status --porcelain`
 
 // unpublishedScript names the committed work in the clone that neither origin nor
-// agent/<task> would carry: HEAD and any other local branch holding commits the task
-// branch does not have and no ref on origin has. A commit origin already has is not work
-// the run would drop. $1 is the work area and $2 the task id.
+// agent/<task> would carry: HEAD, any other local branch, and the stash, each holding
+// commits the task branch does not have and no ref on origin has. A commit origin already
+// has is not work the run would drop. $1 is the work area and $2 the task id.
+//
+// Each finding carries its marker: a stash cannot be committed onto the branch the way
+// those commits can, so the run has to tell the two apart to say what to do about them.
 //
 // Refs are spelled out in full: a short name is disambiguated with a `heads/` prefix when
 // a tag shares it, which would turn refs/heads/<name> into refs/heads/heads/<name>.
@@ -500,7 +498,7 @@ if ! head=$(git -C "$work" symbolic-ref --quiet HEAD); then
 fi
 if [ "$head" != "$ref" ] && git -C "$work" rev-parse --verify --quiet HEAD >/dev/null &&
    [ "$(git -C "$work" rev-list --count HEAD --not "${not[@]}")" -gt 0 ]; then
-  printf 'HEAD is %s, not %s\n' "${head#refs/heads/}" "$branch"
+  printf 'crew-unpublished=HEAD is %s, not %s\n' "${head#refs/heads/}" "$branch"
 fi
 for other in $(git -C "$work" for-each-ref --format='%(refname)' refs/heads); do
   if [ "$other" = "$ref" ]; then
@@ -508,10 +506,55 @@ for other in $(git -C "$work" for-each-ref --format='%(refname)' refs/heads); do
   fi
   count=$(git -C "$work" rev-list --count "$other" --not "${not[@]}")
   if [ "$count" -gt 0 ]; then
-    printf '%s holds %s commit(s) %s does not have\n' "${other#refs/heads/}" "$count" "$branch"
+    printf 'crew-unpublished=%s holds %s commit(s) %s does not have\n' "${other#refs/heads/}" "$count" "$branch"
   fi
 done
+if git -C "$work" rev-parse --verify --quiet refs/stash >/dev/null 2>&1; then
+  printf 'crew-stash\n'
+fi
 `
+
+// The markers unpublishedScript prints: one for committing work the task branch does not
+// have, and one for a stash, which only popping or exporting can keep.
+const (
+	unpublishedMarker = "crew-unpublished="
+	stashMarker       = "crew-stash"
+)
+
+// unpublishedRefusal is the run's refusal to publish a clone whose work the task branch
+// would leave behind, or nil when there is nothing to name. Only the task branch leaves
+// the guest, so work anywhere else would be dropped without a word once the guest is
+// destroyed.
+func unpublishedRefusal(branch, work, report string) error {
+	var unpublished []string
+	stashed := false
+	for _, line := range strings.Split(report, "\n") {
+		line = strings.TrimSpace(line)
+		if msg, ok := strings.CutPrefix(line, unpublishedMarker); ok {
+			unpublished = append(unpublished, msg)
+		} else if line == stashMarker {
+			stashed = true
+		}
+	}
+	switch {
+	case len(unpublished) > 0 && stashed:
+		return fmt.Errorf(
+			"run: %s does not hold everything in %s (%s, and a stash); commit the work on %s so it can leave the guest, and re-run the same task to pop the stash before the guest goes away",
+			branch, work, strings.Join(unpublished, "; "), branch,
+		)
+	case len(unpublished) > 0:
+		return fmt.Errorf(
+			"run: %s does not hold everything in %s (%s); commit the work on %s so it can leave the guest",
+			branch, work, strings.Join(unpublished, "; "), branch,
+		)
+	case stashed:
+		return fmt.Errorf(
+			"run: %s cannot carry the stash in %s; re-run the same task and pop it in the guest, or export it as a patch before the guest goes away",
+			branch, work,
+		)
+	}
+	return nil
+}
 
 // pendingScript counts the commits the task branch has that no ref on origin has, and
 // nothing when the branch does not exist - an unborn branch has nothing to push, and it

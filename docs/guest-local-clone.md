@@ -121,7 +121,9 @@ in the guest and run the task again.
 These situations stop the run instead of guessing, because only `agent/<task>` leaves
 the guest. If the clone holds commits on another branch, or on a detached HEAD, that
 neither `agent/<task>` nor origin already has, the run names where that work is and
-refuses to publish. Where HEAD happens to sit is not the test: a HEAD whose commit is
+refuses to publish. A stash stops it too: it is neither HEAD nor a branch, so nothing
+but popping it or exporting it as a patch keeps that work, and the run never does either
+on the agent's behalf. Where HEAD happens to sit is not the test: a HEAD whose commit is
 already on `agent/<task>` or on origin has nothing to hold back. And if a clone does not
 hold `agent/<task>` while origin already does, the prepare step refuses rather than
 create the branch from the default branch and replace what was pushed: reuse the clone

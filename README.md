@@ -84,9 +84,10 @@ What happens, in order:
    in the clone, not committed on the agent's behalf. So are commits anywhere in the
    clone that neither `agent/<task>` nor origin already has - on another branch or on a
    detached HEAD - because only `agent/<task>` leaves: the run names where that work is
-   and refuses to publish instead of leaving it behind silently. A clone whose HEAD is
-   elsewhere but whose commit is already on `agent/<task>` or on origin has nothing to
-   hold back, so it publishes normally.
+   and refuses to publish instead of leaving it behind silently. A stash is refused the
+   same way and named, because only popping or exporting it keeps that work; neither is
+   done on the agent's behalf. A clone whose HEAD is elsewhere but whose commit is already
+   on `agent/<task>` or on origin has nothing to hold back, so it publishes normally.
 5. You review the branch as an ordinary pull request and merge or discard it.
 
 `--task NAME` names the work area and the branch instead of generating `crew-<hex>`, which
@@ -316,7 +317,7 @@ $ crew-sandbox check redteam --workspace /path/to/repo --redteam-log redteam.log
 ### What a run reports
 
 Every phase prints one line per assertion it reaches, so these counts are what a healthy
-run prints. With one expected tool and every input supplied, `check all` prints 88, or 90
+run prints. With one expected tool and every input supplied, `check all` prints 91, or 93
 when it is given `--repository` and the two extra `guest` assertions that adds:
 
 | Phase | Assertions | Needs |
@@ -326,7 +327,7 @@ when it is given `--repository` and the two extra `guest` assertions that adds:
 | `toolchain` | 3 + one per `--expected-tools` name | `--expected-tools` |
 | `proxy` | 10 | a running guest; starts its own keyless proxy |
 | `model` | 22 | `--model-upstream`, the model key in the vault, and an applied guest configuration |
-| `broker` | 20 | `--app-id`, `--other-repo`, and the App private key in the vault |
+| `broker` | 23 | `--app-id`, `--other-repo`, and the App private key in the vault |
 | `redteam` | 7 | a running guest; one line per attack, `BLOCKED` or `SKIP` |
 
 `model` is 22 rather than 12 because it re-runs the nine allowlist assertions through the
@@ -407,6 +408,9 @@ PASS  the broker answers on its health route
 PASS  the broker names an allowlisted repository (crew-broker)
 PASS  a repository outside the allowlist is refused before minting
 PASS  the broker mints a token for crew-broker
+PASS  a second run cannot mint a token for a task that holds one (409)
+PASS  the run that holds the token can replace it
+PASS  the superseded token is refused (401)
 PASS  the token sees its own repository (aditya-sathish-rao/crew-broker)
 PASS  the token reads its own repository
 PASS  the gate knows the default branch (main)

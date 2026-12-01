@@ -176,8 +176,8 @@ func (b *fakeBroker) revokedTokens() []string {
 
 // fakeGit puts a git on PATH that records its argv and answers the read-only
 // questions the push step asks: the branch the clone is on, a task branch that exists
-// only once it was created, no remote-tracking ref of that name, nothing dirty, one
-// commit to push. It returns the directory holding it.
+// only once it was created, no remote-tracking ref of that name, no stash, nothing
+// dirty, one commit to push. It returns the directory holding it.
 func fakeGit(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -187,6 +187,7 @@ case " $* " in
   *" symbolic-ref "*) printf 'refs/heads/agent/%s\n' "${2##*/}" ;;
   *" switch "*" --create "*) : > "$FM_FAKE_GIT_LOG.created" ;;
   *" rev-parse "*" refs/remotes/"*) exit 1 ;;
+  *" rev-parse "*" refs/stash"*) exit 1 ;;
   *" rev-parse "*) [ -e "$FM_FAKE_GIT_LOG.created" ] || exit 1 ;;
   *" rev-list "*) printf '1\n' ;;
   *" push "*)
@@ -1053,6 +1054,122 @@ func TestPublishingNeverDiscardsCommitsOnTheTaskBranch(t *testing.T) {
 	}
 	if tip := strings.TrimSpace(gitIn(t, gitBin, origin, "rev-parse", "refs/heads/agent/task-1")); tip != later {
 		t.Fatalf("origin's agent/task-1 moved from %s to %s", later, tip)
+	}
+}
+
+// TestUnpublishedRefusalNamesAStash runs the report script against a real clone holding a
+// stash and then reads it the way publishBranch does. A stash is neither HEAD nor a local
+// branch, so it is the one representation the branch checks cannot see, and the guest
+// takes it with it on destroy: a run that published over it would lose the work without a
+// word.
+func TestUnpublishedRefusalNamesAStash(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the guest scripts have nothing to talk to")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	installGuestCredential(t, "task-1")
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
+	seed := t.TempDir()
+	gitIn(t, gitBin, seed, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "README.md")
+	gitIn(t, gitBin, seed, "-c", "user.name=seed", "-c", "user.email=seed@example.com", "commit", "--quiet", "-m", "seed")
+	gitIn(t, gitBin, seed, "remote", "add", "origin", origin)
+	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
+	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
+
+	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
+		t.Fatalf("prepareScript failed: %v\n%s", err, out)
+	}
+	work := filepath.Join(home, "work", "task-1")
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("committed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, work, "add", "a.txt")
+	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "a")
+	bashScript(t, pushScript, work, "task-1")
+
+	// A stash of an agent's own change, with a clean worktree and nothing unpublished.
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("stashed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, work, "stash", "push", "--quiet", "-m", "wip")
+
+	report := bashScript(t, unpublishedScript, work, "task-1")
+	if !strings.Contains(report, stashMarker) {
+		t.Fatalf("the report does not name the stash: %q", report)
+	}
+	refusal := unpublishedRefusal("agent/task-1", work, report)
+	if refusal == nil {
+		t.Fatal("a clone holding a stash published anyway")
+	}
+	for _, want := range []string{"stash", "agent/task-1", work, "pop it in the guest"} {
+		if !strings.Contains(refusal.Error(), want) {
+			t.Fatalf("the refusal does not say %q: %v", want, refusal)
+		}
+	}
+	// The stash is still there: nothing in the tool may drop or pop it.
+	if report := bashScript(t, unpublishedScript, work, "task-1"); !strings.Contains(report, stashMarker) {
+		t.Fatalf("the stash was dropped: %q", report)
+	}
+}
+
+// TestUnpublishedRefusalCoversEachKindOfWork covers the three reports the script can
+// produce: commits the task branch could take with a commit, a stash, and both.
+func TestUnpublishedRefusalCoversEachKindOfWork(t *testing.T) {
+	const work = "/home/agent/work/task-1"
+	cases := []struct {
+		name   string
+		report string
+		want   []string
+	}{
+		{
+			name:   "nothing to name",
+			report: "",
+		},
+		{
+			name:   "a branch the task branch does not have",
+			report: unpublishedMarker + "fix holds 1 commit(s) agent/task-1 does not have\n",
+			want:   []string{"fix holds 1 commit(s)", "commit the work on agent/task-1"},
+		},
+		{
+			name:   "a stash",
+			report: stashMarker + "\n",
+			want:   []string{"cannot carry the stash", work, "pop it in the guest", "export it as a patch"},
+		},
+		{
+			name:   "a branch and a stash",
+			report: unpublishedMarker + "fix holds 1 commit(s) agent/task-1 does not have\n" + stashMarker + "\n",
+			want:   []string{"fix holds 1 commit(s)", "and a stash", "pop the stash"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			refusal := unpublishedRefusal("agent/task-1", work, c.report)
+			if c.want == nil {
+				if refusal != nil {
+					t.Fatalf("a clone holding nothing the branch would drop was refused: %v", refusal)
+				}
+				return
+			}
+			if refusal == nil {
+				t.Fatal("the report produced no refusal")
+			}
+			for _, want := range c.want {
+				if !strings.Contains(refusal.Error(), want) {
+					t.Fatalf("the refusal does not say %q: %v", want, refusal)
+				}
+			}
+		})
+	}
+	if got := unpublishedRefusal("agent/task-1", work, unpublishedMarker+"a holds 1 commit(s) agent/task-1 does not have\n"); strings.Contains(got.Error(), "stash") {
+		t.Fatalf("a report without a stash mentions one: %v", got)
 	}
 }
 

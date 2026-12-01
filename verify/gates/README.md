@@ -15,7 +15,7 @@ observe. The rest are the assertions.
 | `toolchain` | `toolchain.sh` | `agent`, login shell | the tools named by `--expected-tools` resolve under `/nix/store` (location only); the store has no registration errors |
 | `proxy` | `proxy.sh` | `agent` in the guest | the allowlist names hosts; SNI and `Host` cannot be retargeted |
 | `model` | `model.sh` | `agent` in the guest | no credential in the guest; the gateway holds the key |
-| `broker` | `broker.sh` | the host | a token is minted per task, sees one repository, is refused the default branch, and clones and pushes an agent branch with git |
+| `broker` | `broker.sh` | the host | a token is minted per task, a second run cannot mint another for the same task, the run that holds it can replace it and the superseded token stops working, it sees one repository, is refused the default branch, and clones and pushes an agent branch with git |
 
 The gate is told what it cannot know. None of this is a property of this repository, so
 `crew-sandbox check` takes it as flags:

@@ -1,9 +1,10 @@
 # `internal/broker`
 
-The host-side GitHub token broker. A crewmate never holds a GitHub credential: it asks
-the broker for a token scoped to one repository, and the token expires on its own. A task
-may ask again - the publish step does, because a run can outlast the token's hour - and
-the broker replaces the token it holds for that task, revoking the superseded one in the
+The host-side GitHub token broker. A crewmate never holds a long-lived GitHub credential:
+it asks the broker for one token, scoped to a single repository and task, and that token
+is given up and revoked at teardown. A task may ask again - the publish step does,
+because a run can outlast the token's hour - and the broker replaces the token it holds
+for that task, revoking the superseded one in the
 same request so live credentials never accumulate. It replaces only when the request
 presents that exact token, so a second run of the same task cannot take a live one's
 credential. A mint for a different repository than the one the task already holds is

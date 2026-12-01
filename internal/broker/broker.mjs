@@ -1,6 +1,6 @@
-// The host-side token broker. A crewmate never holds a GitHub credential of its
-// own: it asks this for one, gets a token scoped to a single repository for less
-// than an hour, and the token is revoked at teardown.
+// The host-side token broker. A crewmate never holds a long-lived GitHub credential of
+// its own: it asks this for one, gets a token scoped to a single repository and task for
+// less than an hour, and that token is given up and revoked at teardown.
 //
 // The App installation covers one repository, so a token for anything else is
 // refused by GitHub, not by our validation. The allowlist here is the second lock.
