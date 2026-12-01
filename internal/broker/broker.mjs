@@ -199,6 +199,11 @@ const sameToken = (presented, held) => {
 // token it ever handed out, which is the safe direction to fail in.
 const issued = new Map();
 
+// Tokens that were given up but whose GitHub revoke did not confirm, keyed by token.
+// Nothing else remembers them - a run has already let go of the token it replaced - so
+// they stay here until /revoke-all sweeps them.
+const superseded = new Map();
+
 const readJson = (request) =>
   new Promise((resolve, reject) => {
     let body = "";
@@ -299,7 +304,9 @@ const handle = async (request, response) => {
           console.error(
             `REPLACE task=${task} repo=${held.repo} revoked=${revoked}`,
           );
+          if (!revoked) superseded.set(held.token, held.repo);
         } catch (error) {
+          superseded.set(held.token, held.repo);
           console.error(
             `REPLACE task=${task} repo=${held.repo} failed: ${error.message}`,
           );
@@ -329,14 +336,16 @@ const handle = async (request, response) => {
     issued.delete(task);
     // Revoking is a network call, so it can fail. Un-guarded, the rejection escaped
     // the handler and an unhandled rejection terminates the process - taking every
-    // other in-memory token with it, unreachable and therefore unrevokable. The
-    // token is already out of the map, so all that is left is to report it; the
-    // /revoke-all path below takes the same view.
+    // other in-memory token with it, unreachable and therefore unrevokable. A token
+    // whose revoke did not confirm moves to the superseded table, so /revoke-all below
+    // still knows about it.
     try {
       const revoked = await revoke(held.token);
       console.error(`REVOKE task=${task} repo=${held.repo} revoked=${revoked}`);
+      if (!revoked) superseded.set(held.token, held.repo);
       reply(response, 204);
     } catch (error) {
+      superseded.set(held.token, held.repo);
       console.error(
         `REVOKE task=${task} repo=${held.repo} failed: ${error.message}`,
       );
@@ -354,16 +363,23 @@ const handle = async (request, response) => {
   // while still revoking; one slow or failed request must not delay the rest.
   if (request.method === "POST" && route.pathname === "/revoke-all") {
     const tasks = [...issued.entries()];
-    // Take the snapshot out of the map first: a concurrent mint must not be swept
+    const strays = [...superseded.entries()];
+    // Take the snapshot out of both tables first: a concurrent mint must not be swept
     // after this response, and a failed revoke must not be retried here.
     for (const [task] of tasks) issued.delete(task);
-    const results = await Promise.allSettled(
-      tasks.map(async ([task, held]) => ({
+    for (const [token] of strays) superseded.delete(token);
+    const results = await Promise.allSettled([
+      ...tasks.map(async ([task, held]) => ({
         task,
         held,
         revoked: await revoke(held.token),
       })),
-    );
+      ...strays.map(async ([token, repo]) => ({
+        task: "superseded",
+        held: { repo },
+        revoked: await revoke(token),
+      })),
+    ]);
     let revoked = 0;
     for (const result of results) {
       if (result.status === "fulfilled") {
@@ -378,7 +394,7 @@ const handle = async (request, response) => {
         );
       }
     }
-    reply(response, 200, { tasks: tasks.length, revoked });
+    reply(response, 200, { tasks: tasks.length + strays.length, revoked });
     return;
   }
 

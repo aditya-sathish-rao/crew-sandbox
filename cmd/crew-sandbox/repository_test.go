@@ -1067,6 +1067,91 @@ func TestPublishingNeverDiscardsCommitsOnTheTaskBranch(t *testing.T) {
 	}
 }
 
+// TestPrepareScriptRefusesADetachedHeadWithUnpublishedCommits covers a clone left on a
+// detached HEAD holding a commit that no branch and no ref on origin carries: switching
+// back to the task branch would leave it reachable only from the reflog, and the guest
+// takes that with it on destroy. A detached HEAD at the tip loses nothing and is reused,
+// and a worktree the guest cannot read is a refusal rather than a clean one.
+func TestPrepareScriptRefusesADetachedHeadWithUnpublishedCommits(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the clone script has nothing to talk to")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	installGuestCredential(t, "task-1")
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
+	seed := t.TempDir()
+	gitIn(t, gitBin, seed, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "README.md")
+	gitIn(t, gitBin, seed, "-c", "user.name=seed", "-c", "user.email=seed@example.com", "commit", "--quiet", "-m", "seed")
+	gitIn(t, gitBin, seed, "remote", "add", "origin", origin)
+	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
+	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
+
+	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
+		t.Fatalf("prepareScript failed: %v\n%s", err, out)
+	}
+	work := filepath.Join(home, "work", "task-1")
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, work, "add", "a.txt")
+	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "a")
+	bashScript(t, pushScript, work, "task-1")
+
+	// A detached HEAD at the tip carries nothing the branch does not, so reuse is safe.
+	gitIn(t, gitBin, work, "switch", "--quiet", "--detach")
+	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
+		t.Fatalf("prepareScript refused a detached HEAD at the task tip: %v\n%s", err, out)
+	}
+
+	// A worktree the guest cannot read is not a clean one: a failing git status has to
+	// stop the run, not read as "nothing to overwrite".
+	gitIn(t, gitBin, work, "switch", "--quiet", "--detach")
+	broken := t.TempDir()
+	wrapper := fmt.Sprintf("#!/bin/sh\nif [ \"$3\" = status ]; then\n  echo 'fatal: worktree unreadable' >&2\n  exit 128\nfi\nexec %s \"$@\"\n", gitBin)
+	if err := os.WriteFile(filepath.Join(broken, "git"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", broken+string(os.PathListSeparator)+path)
+	out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1")
+	if err == nil {
+		t.Fatalf("prepareScript treated an unreadable worktree as clean: %s", out)
+	}
+	if !strings.Contains(out, "could not read the state") {
+		t.Fatalf("the refusal does not name the unreadable worktree: %s", out)
+	}
+	t.Setenv("PATH", path)
+
+	// A commit made on the detached HEAD reaches no ref once the switch moves HEAD.
+	if err := os.WriteFile(filepath.Join(work, "b.txt"), []byte("b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, work, "add", "b.txt")
+	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "b")
+	detached := strings.TrimSpace(gitIn(t, gitBin, work, "rev-parse", "HEAD"))
+
+	out, err = bashScriptErr(t, prepareScript, "acme/widget", "task-1")
+	if err == nil {
+		t.Fatalf("prepareScript switched over a detached commit: %s", out)
+	}
+	for _, want := range []string{"detached HEAD", detached[:7], "would leave them behind", "commit them on agent/task-1"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("the refusal does not say %q: %s", want, out)
+		}
+	}
+	if head := strings.TrimSpace(gitIn(t, gitBin, work, "rev-parse", "HEAD")); head != detached {
+		t.Fatalf("prepareScript moved HEAD from %s to %s", detached, head)
+	}
+}
+
 // TestUnpublishedRefusalNamesAStash runs the report script against a real clone holding a
 // stash and then reads it the way publishBranch does. A stash is neither HEAD nor a local
 // branch, so it is the one representation the branch checks cannot see, and the guest

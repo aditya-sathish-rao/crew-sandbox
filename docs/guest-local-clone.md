@@ -119,7 +119,8 @@ would resurrect work origin already closed and offer a pull request that cannot 
 Uncommitted work in the kept clone is never stashed or thrown away: when it is in the way
 of switching back to `agent/<task>` or taking what origin pushed, the prepare step refuses
 and names the files, so the operator has to commit or discard them in the guest and run
-the task again.
+the task again. A detached HEAD holding commits that `agent/<task>` and origin do not have
+stops it the same way, because the switch would leave them reachable only from the reflog.
 
 These situations stop the run instead of guessing, because only `agent/<task>` leaves
 the guest. If the clone holds commits on another branch, or on a detached HEAD, that

@@ -160,8 +160,9 @@ push that is still refused is retried once with another fresh token. The broker 
 replacement first and then revokes the superseded token, in one request, and only for a
 request that presents the token it holds: the publish refreshes its own credential, while
 a second run of the same task is refused instead of taking a live run's token. `--task`
-names a work area, not a lock a second run can quietly take over. Each token lives one
-hour, and none of them outlives the run.
+names a work area, not a lock a second run can quietly take over. A revoke that GitHub
+does not confirm leaves the superseded token in the broker's table, so `crew-sandbox down`
+sweeps it too instead of leaving it live until it expires. Each token lives one hour.
 
 ### 3.6 Privilege is reduced by construction
 

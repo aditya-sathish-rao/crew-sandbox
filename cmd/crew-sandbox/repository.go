@@ -460,12 +460,20 @@ if git -C "$work" rev-parse --verify --quiet "$ref" >/dev/null; then
 elif git -C "$work" rev-parse --verify --quiet "$origin_ref" >/dev/null; then
   refuse "origin already has $branch and this clone does not, so creating it here would replace the branch on origin with work that does not contain what was pushed; reuse the guest clone that holds it, or run with a new task id"
 fi
-# Uncommitted work is the agent's, so it is never stashed or thrown away: when the branch
-# switch or the fast-forward would have to write over it, the run stops and names it.
+# Work the agent has not committed, and commits parked on a detached HEAD, would be
+# left behind by the switch or the fast-forward: it is never stashed or thrown away, and
+# a detached commit reaches no ref at all once the switch moves HEAD, so it would go
+# with the guest on destroy.
 if [ "$exists" -eq 1 ] && { [ "$head" != "$ref" ] || [ -n "$behind" ]; }; then
-  dirty=$(git -C "$work" status --porcelain | cut -c4- | tr '\n' ' ' || true)
-  if [ -n "$dirty" ]; then
-    refuse "the clone in $work has uncommitted changes (${dirty% }) and moving it to $branch would overwrite them; commit or discard them in the guest, then run the task again"
+  if [ -z "$head" ] && git -C "$work" rev-parse --verify --quiet HEAD >/dev/null &&
+     [ "$(git -C "$work" rev-list --count HEAD --not --remotes=origin "$ref")" -gt 0 ]; then
+    refuse "the clone in $work has a detached HEAD at $(git -C "$work" rev-parse --short HEAD) with commits $branch and origin do not have, and switching to $branch would leave them behind; commit them on $branch in the guest, then run the task again"
+  fi
+  if ! status=$(git -C "$work" status --porcelain); then
+    refuse "the guest could not read the state of $work, so the run would not know what switching to $branch would leave behind"
+  fi
+  if [ -n "$status" ]; then
+    refuse "the clone in $work has uncommitted changes ($(printf '%s\n' "$status" | cut -c4- | tr '\n' ' ')) and moving it to $branch would overwrite them; commit or discard them in the guest, then run the task again"
   fi
 fi
 if [ "$exists" -eq 1 ]; then

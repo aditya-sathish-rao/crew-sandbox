@@ -105,12 +105,15 @@ clone that is of a different repository, because a task id names one work area a
 as one branch. Uncommitted work in a kept clone is never stashed or thrown away: when it
 is in the way of switching back to `agent/<task>` or taking what origin pushed, the run
 stops and names the files, so commit or discard them in the guest and run the task again.
-`--broker-port` names the broker when it is not listening on 3129. One task takes one
-repository: the token is scoped to a single repository and the work leaves as a single
-branch, so a second `--repository` is refused rather than quietly dropped. A task is also
-one run at a time: the broker replaces the token it holds for a task only when the
-request presents that exact token, and refuses a mint that does not, so starting a second
-run of a live task id is refused while the run that owns it can still publish.
+A detached HEAD holding commits that `agent/<task>` and origin do not have stops it the
+same way, because the switch would leave them reachable only from the reflog: the run says
+which commit it is before the command starts. `--broker-port` names the broker when it
+is not listening on 3129. One task takes one repository: the token is scoped to a single
+repository and the work leaves as a single branch, so a second `--repository` is refused
+rather than quietly dropped. A task is also one run at a time: the broker replaces the
+token it holds for a task only when the request presents that exact token, and refuses a
+mint that does not, so starting a second run of a live task id is refused while the run
+that owns it can still publish.
 
 Repository mode needs a guest created from the current `lima.yaml`, because that is what
 installs `git` and the guest-wide identity a commit needs. A guest that already carries a
