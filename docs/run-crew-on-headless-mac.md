@@ -59,26 +59,25 @@ What crosses the boundary:
 • GitHub access: a host-side broker mints a GitHub App installation token per task (one repository, contents and pull requests only, 60 minutes) and hands it to the pane at spawn.
 • Nothing else: no host mount, no agent forwarding, no vault, no SSH key, no gh login.
 Phase 0: make the mini a reliable headless host
-The how-to below is kunchenguid/headless's to keep true - its README and skill are the instructions, not this page. What this page records is the decisions this project makes around it: the wiring lives in [darwin-module.md](darwin-module.md), and crew-sandbox check headless reports what the machine is actually set to without changing any of it.
-The headless skill
-kunchenguid/headless (MIT licence, shell, no tagged releases) is an agent skill that sets up a headless Mac, Linux or Windows machine over SSH, one step at a time, so it never sleeps, signs itself in after a restart, accepts SSH keys only and can optionally join Tailscale. It is designed so the agent never sees the admin password. You install it with npx skills add kunchenguid/headless -g and invoke it with something like /headless set up my Mac mini at <address> as a headless machine. For a Mac it walks through seven steps, the first being admin access, which you grant once at the machine. The repository also ships a nix-darwin module (darwinModules.headless, flake input github:kunchenguid/headless, options documented in skills/headless/references/mac.md) and a starter flake (nix flake init -t github:kunchenguid/headless#darwin).
-Requirements per the repository: macOS or Linux with bash, ssh and tar on the machine you run it from; a target with an admin account that has a password and Remote Login enabled; an Apple silicon Mac.
-How to use it here
-1.  Read before you run. There are no releases, so pin to a commit hash. Read SKILL.md and the scripts under skills/headless/scripts/mac/ (connect, apply, verify, restart, tailscale). This is an agent changing system settings with admin rights, so treat it as code you are installing, not documentation.
+The how-to is kunchenguid/headless’s to keep true - its README and skill are the instructions, not this page. What this page records is the decisions this project makes around it: the wiring lives in [darwin-module.md](darwin-module.md), and crew-sandbox check headless reports what the machine is actually set to without changing any of it.
+
+kunchenguid/headless (MIT licence, shell, no tagged releases) is an agent skill for the one-off steps a headless machine needs over SSH, and the repository also ships a nix-darwin module (darwinModules.headless) and a starter flake for steady state. Its [README](https://github.com/kunchenguid/headless), the skill and its references are the instructions: installation, requirements, the step-by-step walkthrough and the host checklist all live there, so this page does not repeat them.
+
+What this project decides, on top of that walkthrough:
+
+1.  Pin it to a commit hash, and read it before you run it. It has no tagged releases, and it is an agent changing system settings with admin rights, so treat it as code you are installing rather than documentation; SKILL.md and the scripts under skills/headless/scripts/mac/ (connect, apply, verify, restart, tailscale) are the parts to read.
 2.  Run it from a supervised session on a trusted machine, never from inside the crew sandbox, and never let a crewmate invoke it.
 3.  You have one machine for now. The tool works over SSH, and the repository’s own CI runs the Mac journey over SSH to the same machine, so running it on the mini against itself should work. Test that before relying on it, or wait for the laptop and run it from there.
-4.  Prefer the nix-darwin module for steady state. It keeps never-sleep and key-only SSH in the flake, so a rebuild reproduces them. Use the skill for the one-off steps a module cannot do, such as the first admin grant and installing your public key. Do not let both manage the same settings.
+4.  Use its nix-darwin module for steady state and the skill for the one-off steps a module cannot do, such as the first admin grant and installing your public key. Do not let both manage the same settings; [darwin-module.md](darwin-module.md) records why this repository names none of them.
 5.  Tailscale is already set up on the mini. Skip the skill’s Tailscale step, or check it does not install a second copy. Whichever copy you keep must run as a system daemon, so the network is up before anyone logs in.
-6.  Automatic sign-in and FileVault conflict. The skill makes the machine sign itself in after a restart, and as far as I know macOS does not allow automatic login with FileVault on. That is acceptable for a blank agent host and a real exposure for a machine that holds your personal files. Do not turn FileVault off until the mini holds no personal data, or use the alternative below.
-Alternative to auto sign-in: run the VM and the proxy as LaunchDaemons with UserName set, so they start at boot without a login. Test whether Lima’s vz driver works that way before choosing it. Unattended starts then work with FileVault on, at the cost of a manual unlock after a power loss.
-Host checklist
-• Never sleep; restart after power failure.
-• Key-only sshd, with Screen Sharing enabled as a recovery path.
-• A dummy HDMI plug if you will use Screen Sharing on a headless Mac, since resolution is otherwise poor.
-• Tailscale as a system daemon, with ACL tags so the mini can be reached but cannot start connections to your other devices.
+6.  Automatic sign-in and FileVault conflict: sign-in needs FileVault off, which is acceptable for a blank agent host and a real exposure for a machine that holds your personal files. Do not turn FileVault off until the mini holds no personal data. [darwin-module.md](darwin-module.md) records the trade, and [darwin-authority-shape.md](darwin-authority-shape.md) records why the services are a user agent rather than a daemon that could start at boot without a login.
+
+What this project adds to the flake’s host checklist:
+
 • A hard monthly spend cap on the model provider key, set at the provider.
 • Free disk raised well above the Linux guest’s needs, and an external SSD planned for later macOS VM images.
 • A client you can reach it from while the laptop is missing, such as a phone SSH app over Tailscale.
+• Tailscale ACL tags, so the mini can be reached but cannot start connections to your other devices.
 Gate
 1.  With the screen still attached, cut power and restore it. Within a few minutes the mini must be reachable over Tailscale SSH with no one touching it.
 2.  The skill’s own verify script passes after that reboot.

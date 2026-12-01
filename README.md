@@ -128,7 +128,10 @@ power, restart, SSH and sign-in settings, and this module must not manage them a
 it. See [`docs/darwin-module.md`](docs/darwin-module.md) for the measurement behind that
 choice, the headless split and the FileVault tradeoff, and
 [`docs/darwin-authority-shape.md`](docs/darwin-authority-shape.md) for the comparison
-against a system daemon and against starting the services on demand.
+against a system daemon and against starting the services on demand. The plan that put
+this host work in Phase 0, with the decisions this project makes around that flake (pin
+by commit, a supervised run outside the sandbox, the FileVault trade), is
+[`docs/run-crew-on-headless-mac.md`](docs/run-crew-on-headless-mac.md).
 
 The gateway's token is what a client presents to it; the model key is what the gateway
 presents upstream. By default the token is read from `/etc/crew-model-token` inside the
