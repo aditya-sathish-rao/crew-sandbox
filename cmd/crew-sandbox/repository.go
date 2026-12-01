@@ -128,7 +128,7 @@ func runInRepository(
 		task = named
 	}
 	if !validTask(task) {
-		return fmt.Errorf("run: --task %q must start with a letter or digit and use only A-Z, a-z, 0-9, '.', '_' and '-', with no '..' and not ending in '.lock'", task)
+		return fmt.Errorf("run: --task %q must be 128 characters at most, start with a letter or digit, and use only A-Z, a-z, 0-9, '.', '_' and '-'; it may not contain '..', end in a dot, or end in '.lock'", task)
 	}
 	repo := repositories[0]
 	brokerURL := fmt.Sprintf("http://127.0.0.1:%d", brokerPort)

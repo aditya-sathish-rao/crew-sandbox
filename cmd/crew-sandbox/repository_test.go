@@ -662,24 +662,32 @@ func TestRepositoryModeRefusesASecondRepository(t *testing.T) {
 }
 
 func TestRepositoryModeRefusesANameItCannotUse(t *testing.T) {
+	// A refusal has to name the rule the id broke: one that lists fewer rules than the
+	// check enforces tells the operator to fix something that is not wrong.
 	t.Setenv("HOME", t.TempDir())
 	broker := newFakeBroker(t, "acme/widget")
 	cases := []struct {
 		name string
 		args []string
+		want string
 	}{
-		{"a repository without an owner", []string{"--repository", "widget"}},
-		{"a task that climbs out of the work area", []string{"--repository", "acme/widget", "--task", ".."}},
-		{"a task ending in a dot, which git refuses as a ref", []string{"--repository", "acme/widget", "--task", "task."}},
-		{"a task ending in .lock, which git refuses as a ref", []string{"--repository", "acme/widget", "--task", "deploy.lock"}},
-		{"a task with a slash", []string{"--repository", "acme/widget", "--task", "a/b"}},
+		{"a repository without an owner", []string{"--repository", "widget"}, "is not OWNER/NAME"},
+		{"a task that climbs out of the work area", []string{"--repository", "acme/widget", "--task", ".."}, "may not contain '..'"},
+		{"a task ending in a dot, which git refuses as a ref", []string{"--repository", "acme/widget", "--task", "task."}, "end in a dot"},
+		{"a task ending in .lock, which git refuses as a ref", []string{"--repository", "acme/widget", "--task", "deploy.lock"}, "end in '.lock'"},
+		{"a task longer than the ref allows", []string{"--repository", "acme/widget", "--task", strings.Repeat("x", 129)}, "128 characters"},
+		{"a task with a slash", []string{"--repository", "acme/widget", "--task", "a/b"}, "use only A-Z, a-z, 0-9"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			args := append([]string{"run"}, c.args...)
 			args = append(args, "--broker-port", broker.port(t), "--", "true")
-			if err := run(args); err == nil {
+			err := run(args)
+			if err == nil {
 				t.Fatalf("run accepted %s", c.name)
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("the refusal does not say %q: %v", c.want, err)
 			}
 		})
 	}

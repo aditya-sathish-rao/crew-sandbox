@@ -75,16 +75,18 @@ What happens, in order:
 3. The command runs in that clone as the `agent` account.
 4. What the agent committed is pushed to `refs/heads/agent/<task>`. An installation token
    lives one hour, so the publish does not reuse the one the clone got: right before the
-   push the CLI revokes it and mints a fresh token for the same task and repository, hands
-   that to the guest, and pushes with it. A push that is refused is retried once with
-   another fresh token. The token is then removed from the guest and revoked, and the
-   broker replaces and revokes a token when a task asks for one while it still holds one.
-   Uncommitted changes are reported and left in the clone, not committed on the agent's
-   behalf. So are commits anywhere in the clone that neither `agent/<task>` nor origin
-   already has - on another branch or on a detached HEAD - because only `agent/<task>`
-   leaves: the run names where that work is and refuses to publish instead of leaving it
-   behind silently. A clone whose HEAD is elsewhere but whose commit is already on
-   `agent/<task>` or on origin has nothing to hold back, so it publishes normally.
+   push the CLI asks the broker to replace it with a fresh token for the same task and
+   repository, hands that to the guest, and pushes with it. The broker mints the
+   replacement first and then revokes the superseded token, in one request, so the task
+   never holds no token and a replacement that fails leaves the run's own credential in
+   place. A push that is refused is retried once with another fresh token. The token is
+   then removed from the guest and revoked. Uncommitted changes are reported and left
+   in the clone, not committed on the agent's behalf. So are commits anywhere in the
+   clone that neither `agent/<task>` nor origin already has - on another branch or on a
+   detached HEAD - because only `agent/<task>` leaves: the run names where that work is
+   and refuses to publish instead of leaving it behind silently. A clone whose HEAD is
+   elsewhere but whose commit is already on `agent/<task>` or on origin has nothing to
+   hold back, so it publishes normally.
 5. You review the branch as an ordinary pull request and merge or discard it.
 
 `--task NAME` names the work area and the branch instead of generating `crew-<hex>`, which
