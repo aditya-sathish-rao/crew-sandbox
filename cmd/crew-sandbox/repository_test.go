@@ -52,6 +52,10 @@ type fakeBroker struct {
 	mu       sync.Mutex
 	mints    int
 	requests []brokerRequest
+	// held is the token handed out for a task and not yet replaced or revoked, the way
+	// the real broker's table works: a mint for a task that still holds one is refused
+	// unless it presents that token.
+	held map[string]string
 }
 
 // tokenFor names the token the nth mint hands out. The clone's is the distinctive
@@ -66,7 +70,7 @@ func (b *fakeBroker) tokenFor(mint int) string {
 
 func newFakeBroker(t *testing.T, repos ...string) *fakeBroker {
 	t.Helper()
-	b := &fakeBroker{repos: repos}
+	b := &fakeBroker{repos: repos, held: map[string]string{}}
 	b.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		b.mu.Lock()
@@ -77,24 +81,44 @@ func newFakeBroker(t *testing.T, repos ...string) *fakeBroker {
 		case r.Method == http.MethodGet && r.URL.Path == "/health":
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "issued": 0, "repos": b.repos})
 		case r.Method == http.MethodPost && r.URL.Path == "/token":
+			var mintBody struct {
+				Task       string `json:"task"`
+				Supersedes string `json:"supersedes"`
+			}
+			_ = json.Unmarshal(body, &mintBody)
 			b.mu.Lock()
 			b.mints++
 			mint := b.mints
+			held, holding := b.held[mintBody.Task]
 			b.mu.Unlock()
 			if b.mintStatus != 0 && (b.mintFailAfter == 0 || mint > b.mintFailAfter) {
 				w.WriteHeader(b.mintStatus)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": b.mintMessage})
 				return
 			}
+			if holding && mintBody.Supersedes != held {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"error": mintBody.Task + " already holds a token; a task is one run at a time",
+				})
+				return
+			}
 			expires := time.Now().Add(time.Hour)
 			if mint == 1 && b.cloneExpired {
 				expires = time.Now().Add(-time.Hour)
 			}
+			token := b.tokenFor(mint)
+			b.mu.Lock()
+			b.held[mintBody.Task] = token
+			b.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]string{
-				"token":      b.tokenFor(mint),
+				"token":      token,
 				"expires_at": expires.UTC().Format(time.RFC3339),
 			})
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/token/"):
+			b.mu.Lock()
+			delete(b.held, strings.TrimPrefix(r.URL.Path, "/token/"))
+			b.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
@@ -117,6 +141,20 @@ func (b *fakeBroker) seen() []brokerRequest {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]brokerRequest(nil), b.requests...)
+}
+
+// hold records a token the fake broker has already handed out, so a test can model a run
+// that is still live.
+func (b *fakeBroker) hold(task, token string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.held[task] = token
+}
+
+func (b *fakeBroker) holding(task string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.held[task]
 }
 
 // fakeGit puts a git on PATH that records its argv and answers the read-only
@@ -357,12 +395,50 @@ func TestPublishReplacesTheTokenTheCloneSpent(t *testing.T) {
 	}
 	want := []string{
 		"POST /token",
-		"DELETE /token/task-1",
 		"POST /token",
 		"DELETE /token/task-1",
 	}
 	if strings.Join(order, ", ") != strings.Join(want, ", ") {
 		t.Fatalf("the run asked the broker for %v, want %v", order, want)
+	}
+	// The replacement presents the token it supersedes, which is what keeps another run
+	// of the same task from taking this one's credential.
+	var bodies []string
+	for _, request := range broker.seen() {
+		if request.Method == http.MethodPost && request.Path == "/token" {
+			bodies = append(bodies, request.Body)
+		}
+	}
+	if len(bodies) != 2 || !strings.Contains(bodies[1], `"supersedes":"`+testToken+`"`) {
+		t.Fatalf("the replacement presented %v, want the clone's token as its supersedes", bodies)
+	}
+}
+
+func TestASecondRunOfATaskIsRefusedInsteadOfTakingTheLiveToken(t *testing.T) {
+	// A task is one run at a time. The broker will not hand out a token for a task that
+	// still holds one, so a second run of the same --task fails at the mint: it never
+	// touches the clone and never revokes the credential the live run is using.
+	env := newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+	broker.hold("task-1", testToken)
+
+	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"})
+	if err == nil {
+		t.Fatal("a second run of the same task took over the live one")
+	}
+	if !strings.Contains(err.Error(), "already holds a token") {
+		t.Fatalf("the refusal does not name the held token: %v", err)
+	}
+	if _, statErr := os.Stat(env.gitLog); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("the refused run worked in the task's clone: %v", statErr)
+	}
+	for _, request := range broker.seen() {
+		if request.Method == http.MethodDelete {
+			t.Fatalf("the refused run revoked the live run's token: %+v", broker.seen())
+		}
+	}
+	if held := broker.holding("task-1"); held != testToken {
+		t.Fatalf("the live run's token is now %q, want %s", held, testToken)
 	}
 }
 

@@ -157,9 +157,11 @@ reaches the broker, so its port stays closed. Installation tokens live one hour,
 token minted for the clone is not what publishes: immediately before the push the CLI
 revokes it and has the broker mint a fresh one for the same task and repository, and a
 push that is still refused is retried once with another fresh token. A broker asked to
-mint for a task that already holds a token revokes the superseded one in the same
-operation, so live credentials never accumulate. Each token lives one hour, and none of
-them outlives the run.
+mint for a task that already holds a token replaces it only when the request presents that
+exact token, and revokes the superseded one in the same operation: the publish refreshes
+its own credential, while a second run of the same task is refused instead of taking a
+live run's token. `--task` names a work area, not a lock a second run can quietly take
+over. Each token lives one hour, and none of them outlives the run.
 
 ### 3.6 Privilege is reduced by construction
 

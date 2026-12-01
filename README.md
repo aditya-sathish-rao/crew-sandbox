@@ -101,7 +101,10 @@ to `agent/<task>` or taking what origin pushed, the run stops and names the file
 commit or discard them in the guest and run the task again. `--broker-port` names the
 broker when it is not listening on 3129. One task takes one repository: the token is
 scoped to a single repository and the work leaves as a single branch, so a second
-`--repository` is refused rather than quietly dropped.
+`--repository` is refused rather than quietly dropped. A task is also one run at a time:
+the broker will not hand out a token for a task that still holds one, so starting a
+second run of a live task id is refused instead of taking over the first run's clone and
+credential.
 
 Repository mode needs a guest created from the current `lima.yaml`, because that is what
 installs `git` and the guest-wide identity a commit needs. A guest that already carries a
@@ -410,7 +413,12 @@ PASS  the token creates an agent branch (agent/gate-gate-49064)
 PASS  the token may write an agent branch
 PASS  the default branch refuses the token (409)
 PASS  GitHub refuses the token a write on another repository (403)
-PASS  the gate deletes its agent branch
+PASS  the token clones the repository over https
+PASS  the gate commits in its clone
+PASS  the token pushes an agent branch with git
+PASS  the pushed branch points at the commit the clone made
+PASS  the gate deletes the branch the API probe wrote (agent/gate-gate-49064)
+PASS  the gate deletes the branch the git push wrote (agent/gate-49064-push)
 PASS  the broker revokes the token
 PASS  GitHub refuses the revoked token
 

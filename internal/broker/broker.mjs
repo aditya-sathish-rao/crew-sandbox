@@ -184,6 +184,17 @@ const revoke = async (token) => {
   return status === 204;
 };
 
+// sameToken compares a presented credential with the one the broker holds for a task
+// without leaking where they differ. Anything that is not a non-empty string of the same
+// length is refused before a comparison runs.
+const sameToken = (presented, held) => {
+  if (typeof presented !== "string" || presented.length === 0) return false;
+  const a = Buffer.from(presented, "utf8");
+  const b = Buffer.from(held, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+};
+
 // task id -> the one token it was given. Memory only: a restart strands every
 // token it ever handed out, which is the safe direction to fail in.
 const issued = new Map();
@@ -251,16 +262,24 @@ const handle = async (request, response) => {
       return;
     }
     const held = issued.get(task);
-    if (held && held.repo !== repo) {
-      reply(response, 409, {
-        error: `${task} holds a token for ${held.repo}, not ${repo}; a task takes one repository`,
-      });
-      return;
-    }
-    // A mint for a task that already holds a token replaces it, so a run can ask for a
-    // fresh credential when the one it started with has reached its hour. The superseded
-    // token is revoked in the same operation: live credentials never accumulate.
     if (held) {
+      if (held.repo !== repo) {
+        reply(response, 409, {
+          error: `${task} holds a token for ${held.repo}, not ${repo}; a task takes one repository`,
+        });
+        return;
+      }
+      // A replacement has to present the exact token it is superseding. That is what lets
+      // the run that minted a token refresh it for its own push, while a second run of the
+      // same task is refused: it was never given that token.
+      if (!sameToken(body.supersedes, held.token)) {
+        reply(response, 409, {
+          error: `${task} already holds a token; a task is one run at a time`,
+        });
+        return;
+      }
+      // Revoking the superseded token in the same operation keeps live credentials from
+      // accumulating.
       issued.delete(task);
       try {
         const revoked = await revoke(held.token);

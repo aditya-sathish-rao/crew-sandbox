@@ -37,13 +37,23 @@ func RevokeAll(ctx context.Context, baseURL string) (Revoked, error) {
 }
 
 // Mint asks a running broker for a token that GitHub scopes to repo, for task. The
-// broker refuses a repository outside its allowlist, and a task that already holds a
-// token for a different repository; minting again for the same repository replaces the
-// held token and revokes it. Its own explanation is carried through, because that
-// message is what tells the operator which lock refused.
+// broker refuses a repository outside its allowlist and a task that already holds a
+// token, because one task is one live credential at a time. Its own explanation is
+// carried through, because that message is what tells the operator which lock refused.
 func Mint(ctx context.Context, baseURL, task, repo string) (Minted, error) {
+	return mint(ctx, baseURL, map[string]string{"task": task, "repo": repo})
+}
+
+// Replace asks the broker for a fresh token for task in place of the one it is holding.
+// The broker agrees only when supersedes is that exact token, so the run that minted it
+// can refresh the credential for its own push and a second run of the same task cannot
+// take it. The superseded token is revoked in the same request.
+func Replace(ctx context.Context, baseURL, task, repo, supersedes string) (Minted, error) {
+	return mint(ctx, baseURL, map[string]string{"task": task, "repo": repo, "supersedes": supersedes})
+}
+
+func mint(ctx context.Context, baseURL string, body map[string]string) (Minted, error) {
 	var minted Minted
-	body := map[string]string{"task": task, "repo": repo}
 	if err := call(ctx, http.MethodPost, baseURL, "/token", body, &minted); err != nil {
 		return Minted{}, err
 	}
@@ -73,9 +83,9 @@ func Revoke(ctx context.Context, baseURL, task string) error {
 // call performs one broker request and decodes a successful JSON answer into out.
 //
 // A non-2xx answer is an error that carries the broker's own message: every refusal
-// here (403 outside the allowlist, 409 a task that holds a token for another
-// repository) is something the caller has to show the operator, and a bare status
-// code would hide which lock refused.
+// here (403 outside the allowlist, 409 a task that holds a token for another repository
+// or a replacement that does not present it) is something the caller has to show the
+// operator, and a bare status code would hide which lock refused.
 func call(ctx context.Context, method, baseURL, path string, in, out any) error {
 	var body io.Reader
 	if in != nil {

@@ -188,7 +188,7 @@ func runInRepository(
 	// The branch leaves even when the command failed: partial work is exactly what a
 	// reviewer discards, and holding it back would hide it. The command's own exit
 	// status still decides the run's.
-	pushErr := publishBranch(g, brokerURL, repo, task, work)
+	pushErr := publishBranch(g, brokerURL, repo, task, work, minted.Token)
 	var exitErr *exec.ExitError
 	switch {
 	case errors.As(runErr, &exitErr):
@@ -279,7 +279,7 @@ func prepareClone(g lima.Guest, repo, task string) (string, error) {
 }
 
 // publishBranch pushes the task branch and tells the operator what to review.
-func publishBranch(g lima.Guest, brokerURL, repo, task, work string) error {
+func publishBranch(g lima.Guest, brokerURL, repo, task, work, credential string) error {
 	branch := "agent/" + task
 	out, err := guestShell(g, false, unpublishedScript, work, task)
 	if err != nil {
@@ -321,16 +321,19 @@ func publishBranch(g lima.Guest, brokerURL, repo, task, work string) error {
 		return nil
 	}
 	// The push does not use the token that cloned: that one is an hour old at best, and a
-	// run can be longer than that.
-	if err := refreshCredential(g, brokerURL, task, repo); err != nil {
+	// run can be longer than that. Each refresh hands back the credential it replaced, so
+	// the next replacement can present it.
+	credential, err = refreshCredential(g, brokerURL, task, repo, credential)
+	if err != nil {
 		return err
 	}
 	if _, err := guestShell(g, true, pushScript, work, task); err != nil {
 		// A refused push gets one more credential and exactly one more attempt: the token
 		// it just used was minted seconds before, so the refusal is about that credential,
 		// and the commits are on the guest's disk either way.
-		if refreshErr := refreshCredential(g, brokerURL, task, repo); refreshErr != nil {
-			return refreshErr
+		credential, err = refreshCredential(g, brokerURL, task, repo, credential)
+		if err != nil {
+			return err
 		}
 		if _, retryErr := guestShell(g, true, pushScript, work, task); retryErr != nil {
 			return fmt.Errorf("run: the guest could not push agent/%s to %s: %w", task, repo, retryErr)
@@ -343,26 +346,26 @@ func publishBranch(g lima.Guest, brokerURL, repo, task, work string) error {
 // refreshCredential replaces the task's token with one minted now, for the same task and
 // the same repository, and hands it to the guest. The token that cloned lives one hour, so
 // a longer run would otherwise reach the push with a credential GitHub has already
-// expired. The superseded token is given up first; a broker that is asked to mint while it
-// still holds one for the task revokes that one in the same operation.
-func refreshCredential(g lima.Guest, brokerURL, task, repo string) error {
+// expired. It presents the token it is replacing, so the broker hands it a new one only
+// for this run's own credential, and revokes the superseded token in the same request.
+func refreshCredential(g lima.Guest, brokerURL, task, repo, supersedes string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if err := broker.Revoke(ctx, brokerURL, task); err != nil {
-		fmt.Fprintf(os.Stderr, "crew-sandbox: the broker did not give up the clone's token for %s: %v\n", task, err)
-	}
-	minted, err := broker.Mint(ctx, brokerURL, task, repo)
+	minted, err := broker.Replace(ctx, brokerURL, task, repo, supersedes)
 	if err != nil {
-		return fmt.Errorf("run: the broker could not issue a credential to publish %s with: %w", repo, err)
+		return "", fmt.Errorf("run: the broker could not issue a credential to publish %s with: %w", repo, err)
 	}
 	expires, err := tokenExpiry(minted.ExpiresAt)
 	if err != nil {
-		return fmt.Errorf("run: the broker's token to publish with has no usable expiry (%q): %w", minted.ExpiresAt, err)
+		return "", fmt.Errorf("run: the broker's token to publish with has no usable expiry (%q): %w", minted.ExpiresAt, err)
 	}
 	if !expires.After(time.Now()) {
-		return fmt.Errorf("run: the broker issued a token for %s that had already expired at %s, so the push would be refused", repo, minted.ExpiresAt)
+		return "", fmt.Errorf("run: the broker issued a token for %s that had already expired at %s, so the push would be refused", repo, minted.ExpiresAt)
 	}
-	return installCredential(g, task, minted.Token)
+	if err := installCredential(g, task, minted.Token); err != nil {
+		return "", err
+	}
+	return minted.Token, nil
 }
 
 // tokenExpiry is the expiry the broker reports for a token, as GitHub states it.
