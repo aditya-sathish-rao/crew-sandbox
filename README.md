@@ -391,8 +391,8 @@ $ crew-sandbox broker --selftest   # JWT signing against the configured key
 
 ### Where the gates run
 
-The gates run on the operator's machine, against the operator's guest. They are not wired
-into CI, and a self-hosted runner is not worth it yet, for three reasons:
+The guest gates run on the operator's machine, against the operator's guest. They are not
+wired into CI, and a self-hosted runner is not worth it yet, for three reasons:
 
 - **No hosted runner can run them.** The guest is `vmType: vz`, which is Apple's
   Virtualization.framework, and a GitHub-hosted macOS runner is itself a machine virtualized
