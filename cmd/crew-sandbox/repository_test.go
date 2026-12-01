@@ -93,9 +93,9 @@ func (b *fakeBroker) seen() []brokerRequest {
 }
 
 // fakeGit puts a git on PATH that records its argv and answers the read-only
-// questions the push step asks: the branch the clone is on, no other branch with
-// unpublished work, no ref of that name yet, nothing dirty, one commit to push. It
-// returns the directory holding it.
+// questions the push step asks: the branch the clone is on, a task branch that exists
+// only once it was created, no remote-tracking ref of that name, nothing dirty, one
+// commit to push. It returns the directory holding it.
 func fakeGit(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -103,7 +103,9 @@ func fakeGit(t *testing.T) string {
 printf '%s\n' "$*" >> "$FM_FAKE_GIT_LOG"
 case " $* " in
   *" symbolic-ref "*) printf 'refs/heads/agent/%s\n' "${2##*/}" ;;
-  *" rev-parse "*) exit 1 ;;
+  *" switch "*" --create "*) : > "$FM_FAKE_GIT_LOG.created" ;;
+  *" rev-parse "*" refs/remotes/"*) exit 1 ;;
+  *" rev-parse "*) [ -e "$FM_FAKE_GIT_LOG.created" ] || exit 1 ;;
   *" rev-list "*) printf '1\n' ;;
 esac
 exit 0
@@ -190,6 +192,23 @@ func TestRepositoryModeClonesAndPushesWithoutAHostMount(t *testing.T) {
 		if !strings.Contains(git, want) {
 			t.Fatalf("the guest never ran %q; git argv was:\n%s", want, git)
 		}
+	}
+}
+
+func TestRepositoryModeReturnsTheGuestExitStatus(t *testing.T) {
+	// The contract is the same as the mount path's: the command's own exit status decides
+	// the run's. Wrapping it in a generic failure would tell an orchestrator that the run
+	// broke rather than that the command said no.
+	newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+
+	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "sh", "-c", "exit 7"})
+	var exit exitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("repository mode did not return an exit status: %v", err)
+	}
+	if exit.code != 7 {
+		t.Fatalf("exit code = %d, want 7", exit.code)
 	}
 }
 
@@ -652,6 +671,50 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 	gitIn(t, gitBin, work, "switch", "--quiet", "--orphan", "empty")
 	if report := bashScript(t, unpublishedScript, work, "task-1"); strings.TrimSpace(report) != "" {
 		t.Fatalf("an orphan branch with no commits was reported as unpublished: %q", report)
+	}
+}
+
+// TestGuestScriptsHandleAMissingTaskBranch covers the two ways refs/heads/agent/<task>
+// is absent: a clone of an empty repository, whose branch is unborn, and a clone where
+// the agent deleted the branch it was given and committed somewhere else. Both are
+// ordinary states of a clone the agent owns, and neither may turn the publish step into
+// git's exit status 128 instead of an answer about what the branch would carry.
+func TestGuestScriptsHandleAMissingTaskBranch(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the guest scripts have nothing to talk to")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	installGuestCredential(t, "task-1")
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
+	work := filepath.Join(home, "work", "task-1")
+	gitIn(t, gitBin, "", "clone", "--quiet", origin, work)
+	gitIn(t, gitBin, work, "switch", "--quiet", "--create", "agent/task-1")
+
+	// Nothing committed on an unborn task branch: nothing to name and nothing to push.
+	if report := strings.TrimSpace(bashScript(t, unpublishedScript, work, "task-1")); report != "" {
+		t.Fatalf("an unborn task branch with nothing committed was reported as %q", report)
+	}
+	if pending := strings.TrimSpace(bashScript(t, pendingScript, work, "task-1")); pending != "0" {
+		t.Fatalf("pending count on an unborn task branch = %q, want 0", pending)
+	}
+
+	// The agent commits on another branch, which leaves the task branch absent: the work
+	// has to be named and the push has to be skipped, not failed.
+	gitIn(t, gitBin, work, "switch", "--quiet", "--create", "fix")
+	if err := os.WriteFile(filepath.Join(work, "fix.txt"), []byte("work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, work, "add", "fix.txt")
+	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "fix")
+	if report := strings.TrimSpace(bashScript(t, unpublishedScript, work, "task-1")); !strings.Contains(report, "fix holds 1 commit") {
+		t.Fatalf("work the task branch does not have was reported as %q", report)
+	}
+	if pending := strings.TrimSpace(bashScript(t, pendingScript, work, "task-1")); pending != "0" {
+		t.Fatalf("pending count with the task branch absent = %q, want 0", pending)
 	}
 }
 

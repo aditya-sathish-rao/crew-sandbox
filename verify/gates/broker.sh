@@ -223,6 +223,10 @@ pushed=0
 push_dir=$(mktemp -d)
 CREW_GATE_TOKEN="$token"
 export CREW_GATE_TOKEN
+# A token the remote rejects must fail the phase, not ask the operator for a username on
+# their tty: every other git call in this repository drives git non-interactively.
+export GIT_TERMINAL_PROMPT=0
+export GIT_ASKPASS=/bin/false
 # shellcheck disable=SC2016  # git runs this in its own shell, which expands the token
 push_helper='!f() { echo username=x-access-token; echo "password=$CREW_GATE_TOKEN"; }; f'
 # The helper list is cleared first: an inherited osxkeychain or gh helper would
@@ -259,7 +263,7 @@ if [[ -d "$push_dir/clone/.git" ]]; then
     flunk "the pushed branch points at the commit the clone made (status ${code}, remote ${remote_sha:-none}, local ${local_sha:-none})"
   fi
 fi
-unset CREW_GATE_TOKEN
+unset CREW_GATE_TOKEN GIT_TERMINAL_PROMPT GIT_ASKPASS
 rm -rf "$push_dir"
 
 # 5. The gate cleans up both branches it made, before the token is revoked. The EXIT

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -183,13 +184,13 @@ func runInRepository(
 	// reviewer discards, and holding it back would hide it. The command's own exit
 	// status still decides the run's.
 	pushErr := publishBranch(g, repo, task, work)
-	var exit exitError
+	var exitErr *exec.ExitError
 	switch {
-	case errors.As(runErr, &exit):
+	case errors.As(runErr, &exitErr):
 		if pushErr != nil {
 			fmt.Fprintf(os.Stderr, "crew-sandbox: %v\n", pushErr)
 		}
-		return exit
+		return exitError{code: exitErr.ExitCode()}
 	case runErr != nil:
 		return errors.Join(runErr, pushErr)
 	default:
@@ -397,27 +398,42 @@ const unpublishedScript = `set -eu
 work=$1
 branch="agent/$2"
 ref="refs/heads/$branch"
+# The task branch may not exist yet: a clone of an empty repository starts on an unborn
+# branch, and the agent can delete or rename the branch it was given. A ref that is not
+# there excludes nothing, and passing it to --not would abort the count instead.
+not=(--remotes=origin)
+if git -C "$work" rev-parse --verify --quiet "$ref" >/dev/null; then
+  not+=("$ref")
+fi
 if ! head=$(git -C "$work" symbolic-ref --quiet HEAD); then
   head="detached at $(git -C "$work" rev-parse --short HEAD)"
 fi
 if [ "$head" != "$ref" ] && git -C "$work" rev-parse --verify --quiet HEAD >/dev/null &&
-   [ "$(git -C "$work" rev-list --count HEAD --not --remotes=origin "$ref")" -gt 0 ]; then
+   [ "$(git -C "$work" rev-list --count HEAD --not "${not[@]}")" -gt 0 ]; then
   printf 'HEAD is %s, not %s\n' "${head#refs/heads/}" "$branch"
 fi
 for other in $(git -C "$work" for-each-ref --format='%(refname)' refs/heads); do
   if [ "$other" = "$ref" ]; then
     continue
   fi
-  count=$(git -C "$work" rev-list --count "$other" --not --remotes=origin "$ref")
+  count=$(git -C "$work" rev-list --count "$other" --not "${not[@]}")
   if [ "$count" -gt 0 ]; then
     printf '%s holds %s commit(s) %s does not have\n' "${other#refs/heads/}" "$count" "$branch"
   fi
 done
 `
 
-// pendingScript counts the commits the task branch has that no ref on origin has.
+// pendingScript counts the commits the task branch has that no ref on origin has, and
+// nothing when the branch does not exist - an unborn branch has nothing to push, and it
+// is also the answer that keeps pushScript from being asked for a ref it cannot resolve.
 // $1 is the work area and $2 the task id.
-const pendingScript = `git -C "$1" rev-list --count "refs/heads/agent/$2" --not --remotes=origin`
+const pendingScript = `set -eu
+if ! git -C "$1" rev-parse --verify --quiet "refs/heads/agent/$2" >/dev/null; then
+  printf '0\n'
+  exit 0
+fi
+git -C "$1" rev-list --count "refs/heads/agent/$2" --not --remotes=origin
+`
 
 // pushScript publishes the task branch. The force is confined to a ref only this
 // task writes, and the token cannot touch the default branch: a re-run replaces its
