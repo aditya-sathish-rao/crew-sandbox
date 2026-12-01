@@ -30,6 +30,7 @@ flunk() {
 loginwindow=/Library/Preferences/com.apple.loginwindow
 kcpassword=/etc/kcpassword
 sshd_config=/etc/ssh/sshd_config
+sshd_auth=$(dirname -- "${BASH_SOURCE[0]}")/sshd-auth.sh
 
 # nix-darwin's `launchd.labelPrefix`, which this repository's module does not
 # override, so these are the labels launchd holds the two agents under. The bare
@@ -83,70 +84,21 @@ file_owner() {
   stat -c '%U' "$1" 2>/dev/null || stat -f '%Su' "$1" 2>/dev/null || echo unreadable
 }
 
-# sshd_lines <file>: the configuration lines sshd would read, in the order it reads
-# them. sshd keeps the first value it finds for a keyword and ignores later ones,
-# and macOS pulls `/etc/ssh/sshd_config.d/*` in at an `Include` line, so a drop-in
-# counts where that line sits rather than at the end. A drop-in can itself
-# include another file, so Includes are expanded in place all the way down.
-sshd_lines() {
-  local file=$1 line pattern included
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" =~ ^[[:space:]]*Include[[:space:]]+(.+)$ ]]; then
-      # shellcheck disable=SC2086  # the patterns are sshd's own globs, expanded here
-      for pattern in ${BASH_REMATCH[1]//\"/}; do
-        # sshd reads a relative path relative to its own configuration directory.
-        [[ "$pattern" == /* ]] || pattern=/etc/ssh/$pattern
-        # shellcheck disable=SC2086
-        for included in $pattern; do
-          [[ -f "$included" ]] && sshd_lines "$included"
-        done
-      done
-    else
-      printf '%s\n' "$line"
-    fi
-  done < "$file"
-}
-
-# sshd_settings holds the first value of every keyword, so each lookup is a read of
-# what the daemon would apply rather than a grep of one file. sshd keeps the first
-# value it obtains for a keyword, `ChallengeResponseAuthentication` is its
-# deprecated name for `KbdInteractiveAuthentication` (one shared option), and a
-# `Match` block is conditional on the client, so a value inside one is not what a
-# login from the network meets; `Match all` only ends such a block.
-sshd_settings=$(sshd_lines "$sshd_config" | awk '
-  {
-    line = $0
-    sub(/^[[:space:]]+/, "", line)
-    if (line ~ /^#/ || line == "") next
-    # sshd accepts `Keyword value` and `Keyword=value`, with spaces allowed
-    # around the `=` as well.
-    gsub(/[[:space:]]*=[[:space:]]*/, " ", line)
-    if (match(line, /[[:space:]]/)) {
-      key = tolower(substr(line, 1, RSTART - 1))
-      rest = substr(line, RSTART + RLENGTH)
-    } else {
-      key = tolower(line)
-      rest = ""
-    }
-    sub(/^[[:space:]]+/, "", rest)
-    value = rest
-    sub(/[[:space:]].*$/, "", value)
-    if (value ~ /^".*"$/) value = substr(value, 2, length(value) - 2)
-    if (key == "match") {
-      in_match = (tolower(value) != "all")
-      next
-    }
-    if (in_match || value == "") next
-    if (key == "challengeresponseauthentication") key = "kbdinteractiveauthentication"
-    if (key == "passwordauthentication" || key == "kbdinteractiveauthentication") value = tolower(value)
-    if (key in seen) next
-    seen[key] = 1
-    print key " " value
-  }
-')
+# sshd-auth.sh reads what sshd reads - drop-ins, nested Includes, the deprecated
+# spelling of the keyboard-interactive option - and reports the global value of
+# each password keyword plus any Match-block value that turns one back on. A
+# configuration it cannot read in full is not evidence of anything, so it fails
+# instead of reporting the part it managed to parse.
+sshd_settings=""
+if sshd_settings=$(bash "$sshd_auth" "$sshd_config"); then
+  sshd_read=1
+else
+  sshd_read=0
+  flunk "could not read the sshd configuration sshd would apply (${sshd_config} or an Include it names)"
+fi
 
 sshd_value() {
-  printf '%s\n' "$sshd_settings" | awk -v key="$1" '$1 == key { print $2; exit }'
+  printf '%s\n' "$sshd_settings" | awk -v key="$1" '$1 == "global" && $2 == key { print $3; exit }'
 }
 
 idle=$(pmset_values sleep)
@@ -177,15 +129,25 @@ else
 fi
 
 # OpenSSH's built-in default for both keywords is "yes", so a configuration that
-# names neither is a machine that still accepts a password.
-password_auth=$(sshd_value passwordauthentication)
-password_auth=${password_auth:-yes}
-kbd_auth=$(sshd_value kbdinteractiveauthentication)
-kbd_auth=${kbd_auth:-yes}
-if [[ "$password_auth" == "no" && "$kbd_auth" == "no" ]]; then
-  pass "SSH takes public keys only (no password or keyboard-interactive sign-in)"
-else
-  flunk "SSH takes public keys only (PasswordAuthentication is '${password_auth}', KbdInteractiveAuthentication is '${kbd_auth}')"
+# names neither is a machine that still accepts a password. A Match block overrides
+# the global section for the connections that satisfy it, and which clients those
+# are is not something this gate can know, so any Match block that can turn either
+# keyword on means the keys-only verdict does not print.
+if [[ "$sshd_read" -eq 1 ]]; then
+  password_auth=$(sshd_value passwordauthentication)
+  password_auth=${password_auth:-yes}
+  kbd_auth=$(sshd_value kbdinteractiveauthentication)
+  kbd_auth=${kbd_auth:-yes}
+  match_auth=$(printf '%s\n' "$sshd_settings" | awk '$1 == "match" { print $2 "=" $3 }')
+  if [[ "$password_auth" == "no" && "$kbd_auth" == "no" && -z "$match_auth" ]]; then
+    pass "SSH takes public keys only (no password or keyboard-interactive sign-in)"
+  else
+    reason="PasswordAuthentication is '${password_auth}', KbdInteractiveAuthentication is '${kbd_auth}'"
+    if [[ -n "$match_auth" ]]; then
+      reason="${reason}, and a Match block sets ${match_auth//$'\n'/, }"
+    fi
+    flunk "SSH takes public keys only ($reason)"
+  fi
 fi
 
 # Automatic sign-in, and the two things that decide whether it can actually start

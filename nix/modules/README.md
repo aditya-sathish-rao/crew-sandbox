@@ -70,6 +70,7 @@ what launchd would actually be given, because a misspelled option or a bad
 - the provider and the key's Secret Name reach the proxy as flags, not baked in
 - the App ID and port reach the broker, on its own listener
 - the log directory is created at activation, since launchd will not create it
-- the host's own `power.*` and login-window settings are left to the headless module
+- the host's own `power.*` options and `system.defaults.loginwindow.autoLoginUser` are
+  left to the headless module
 - a disabled module registers no agent, and an enabled broker with no App ID warns
   instead of starting a broker that can mint nothing

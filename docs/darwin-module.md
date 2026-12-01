@@ -156,7 +156,7 @@ reports on this machine rather than on a stand-in one:
 | Read | Assertion |
 | --- | --- |
 | `pmset -g custom`, `pmset -g` | the machine and its disks never sleep on an idle timer, and the machine restarts after a power failure |
-| `/etc/ssh/sshd_config` and its drop-ins, nested `Include`s included, in the order sshd reads them | `PasswordAuthentication` and `KbdInteractiveAuthentication` (older hosts name it `ChallengeResponseAuthentication`) are off, so SSH takes keys only |
+| `/etc/ssh/sshd_config` and its drop-ins, nested `Include`s included, in the order sshd reads them | `PasswordAuthentication` and `KbdInteractiveAuthentication` (older hosts name it `ChallengeResponseAuthentication`) are off in the global section, and no `Match` block turns either on, so SSH takes keys only |
 | `defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser`, `fdesetup isactive` | who the login window signs in, and whether FileVault would stop that session from starting |
 | `/etc/kcpassword` | the stored password is there, root-owned and mode 0600, and is gone when automatic sign-in is off |
 | `launchctl print gui/$(id -u)/org.nixos.crew-sandbox-proxy` and `.../org.nixos.crew-sandbox-broker` | this repository's two services are loaded in the login session |

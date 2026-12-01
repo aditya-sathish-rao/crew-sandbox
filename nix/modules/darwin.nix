@@ -34,7 +34,8 @@
 # for steady state. This module writes none of those settings, and deliberately
 # does not offer an option that would let a consumer set them through it. Two
 # owners for one setting means whichever `darwin-rebuild` ran last wins, so exactly
-# one flake names each value; `checks.darwin` asserts this one names none.
+# one flake names each value; `checks.darwin` asserts this one sets no `power.*`
+# option and no `system.defaults.loginwindow.autoLoginUser`.
 #
 # `crew-sandbox check headless` reads the machine back and reports those settings
 # alongside the two services, so a host that was configured differently is visible

@@ -250,11 +250,11 @@ on tmpfs and treating a failed copy as a named tampering failure.
   and `darwinModules.headless`, pinned by commit, for steady state. A consumer adds it
   as a flake input and imports the module, and must not let this repository manage the
   same settings - two owners for one setting means whichever `darwin-rebuild` ran last
-  wins. This repository's module therefore defines no `power.*` or login-window option,
-  and `checks.darwin` asserts it writes neither. Automatic sign-in needs FileVault off,
-  so a machine that holds personal data prefers the boot-time-service route with a
-  manual unlock; choosing between the two is the operator's decision, and no policy
-  change here makes it. `crew-sandbox check headless` reports what the machine is
+  wins. This repository's module therefore defines no `power.*` option and no
+  `system.defaults.loginwindow.autoLoginUser`, and `checks.darwin` asserts it writes
+  neither. Automatic sign-in needs FileVault off, so a machine that holds personal data
+  prefers the boot-time-service route with a manual unlock; choosing between the two is
+  the operator's decision, and no policy change here makes it. `crew-sandbox check headless` reports what the machine is
   actually set to, including those settings and the two services; it sets nothing and
   does not prove the machine survives a power cut, which stays a step someone runs by
   hand.

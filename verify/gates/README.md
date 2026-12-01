@@ -36,7 +36,10 @@ expects on the default branch; it is applied by hand, once per repository.
 
 `headless` is the one gate whose subject is the host rather than the guest, so it needs no
 VM and is not part of `check all`: a host can run every boundary gate without being
-configured as a crew host. Run it after each `darwin-rebuild switch`.
+configured as a crew host. Run it after each `darwin-rebuild switch`. Its sshd readback
+lives in `sshd-auth.sh`, which expands the `Include`s sshd reads and reports the values it
+would apply, so the keys-only verdict comes from the daemon's configuration rather than
+from one file.
 
 It takes no input and changes nothing: it reads the paths macOS itself uses, so it reports
 on this machine rather than on a stand-in one. Most of what it reports - sleep, restart
