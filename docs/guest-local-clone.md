@@ -135,7 +135,8 @@ that holds it, or run with a new task id. The reverse is refused too: a clone th
 published `agent/<task>` while origin no longer has it is a task whose branch was merged
 or deleted upstream, so the prepare step stops and names the branch rather than recreating
 it, because pushing again would resurrect work origin already closed. Continue with a new
-task id, and attach to the guest if that clone still holds anything you need.
+task id; if that clone still holds anything you need, start a task whose command copies it
+out and commits it, because the guest holds no credential between runs.
 
 ## Resolved decisions
 
