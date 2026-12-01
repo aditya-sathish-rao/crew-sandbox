@@ -83,8 +83,8 @@ checkout (untracked files, `.env`). Cloning from the broker's token is cleaner.
 | File | Change |
 | --- | --- |
 | `cmd/crew-sandbox/main.go` | `--repository OWNER/NAME`, `--task NAME` and `--broker-port PORT` alongside `--workspace`; with `--repository` no host mount is created at all and the command runs in `/home/agent/work/<task>`. `--workspace --writable` keeps working, and keeps printing the host-code-execution warning it now prints. `check` takes `--repository` so the guest phase can assert the repository-mode case. |
-| `cmd/crew-sandbox/repository.go` | The mode itself: repository and task validation, the broker preflight and mint, the credential file, clone, push, and revoke. |
-| `internal/broker/client.go` | `Repos`, `Mint` and `Revoke` for the three broker routes a run uses. |
+| `cmd/crew-sandbox/repository.go` | The mode itself: repository and task validation, the broker preflight and mint, the credential file, clone, the replacement minted for the push, push, and revoke. |
+| `internal/broker/client.go` | `Repos`, `Mint`, `Replace` and `Revoke`: the allowlist a run checks, the token it clones with, the fresh token it mints for the push in place of that one, and the revoke at teardown. |
 | `internal/lima/lima.go` | `RunInput`, so the token crosses into the guest on stdin rather than in an argv or a host file. The mount model is unchanged: mounts are already optional and exact-matched, so repository mode simply asks for none, and an instance that still carries one is refused. |
 | `internal/lima/lima.yaml` | `git` and `ca-certificates` in the provisioned toolchain, and a guest-wide commit identity so `git commit` works without per-task git identity work. |
 | `verify/gates/` | `guest` gains a repository-mode case: no host mount, the work area is the guest's own disk, and the guest has `git`. `broker` gains a real clone and push of an agent branch with the minted token, checked against the ref the clone produced. |

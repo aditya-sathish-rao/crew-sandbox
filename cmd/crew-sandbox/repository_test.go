@@ -56,6 +56,9 @@ type fakeBroker struct {
 	// the real broker's table works: a mint for a task that still holds one is refused
 	// unless it presents that token.
 	held map[string]string
+	// revoked records the tokens the broker gave up, in order: the ones a replacement
+	// superseded and the ones revoked by DELETE.
+	revoked []string
 }
 
 // tokenFor names the token the nth mint hands out. The clone's is the distinctive
@@ -110,6 +113,9 @@ func newFakeBroker(t *testing.T, repos ...string) *fakeBroker {
 			token := b.tokenFor(mint)
 			b.mu.Lock()
 			b.held[mintBody.Task] = token
+			if holding {
+				b.revoked = append(b.revoked, held)
+			}
 			b.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"token":      token,
@@ -117,7 +123,11 @@ func newFakeBroker(t *testing.T, repos ...string) *fakeBroker {
 			})
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/token/"):
 			b.mu.Lock()
-			delete(b.held, strings.TrimPrefix(r.URL.Path, "/token/"))
+			task := strings.TrimPrefix(r.URL.Path, "/token/")
+			if held := b.held[task]; held != "" {
+				b.revoked = append(b.revoked, held)
+			}
+			delete(b.held, task)
 			b.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -155,6 +165,13 @@ func (b *fakeBroker) holding(task string) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.held[task]
+}
+
+// revokedTokens is every token the broker gave up, in the order it did.
+func (b *fakeBroker) revokedTokens() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.revoked...)
 }
 
 // fakeGit puts a git on PATH that records its argv and answers the read-only
@@ -482,7 +499,9 @@ func TestPublishRetriesOnlyOnce(t *testing.T) {
 
 func TestPublishSaysWhenTheBrokerCannotIssueACredential(t *testing.T) {
 	// A publish whose credential cannot be minted has to fail as that, not as the guest
-	// push's exit status: the operator can act on the first and not on the second.
+	// push's exit status: the operator can act on the first and not on the second. A
+	// replacement that never happened must also leave the run's own token in the broker's
+	// table, so the run's teardown revokes it instead of stranding a live credential.
 	newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
 	broker.mintStatus = http.StatusBadGateway
@@ -498,6 +517,12 @@ func TestPublishSaysWhenTheBrokerCannotIssueACredential(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "exit status") {
 		t.Fatalf("the failure reads as a guest push error: %v", err)
+	}
+	if revoked := broker.revokedTokens(); len(revoked) != 1 || revoked[0] != testToken {
+		t.Fatalf("the failed replacement left %v revoked, want the clone's token %s", revoked, testToken)
+	}
+	if held := broker.holding("task-1"); held != "" {
+		t.Fatalf("the run's token is still held after teardown: %q", held)
 	}
 }
 

@@ -105,13 +105,14 @@ rather than a convenience: an agent that can write .git/hooks, .git/config
 operator's machine the next time git or make runs there.
 
 --repository is the same job with no mount at all, and it is the mode to prefer. The
-guest clones OWNER/NAME into /home/agent/work/<task> with a token the broker mints
-for that repository alone, the command runs in the clone as the agent account, and
-the work leaves as refs/heads/agent/<task> pushed with the same token, which is then
-revoked. Nothing reaches the host until the operator merges a pull request. It
-refuses to start when the broker is unreachable or the repository is not on the
-broker's allowlist, and it takes one repository: one token, one repository, one
-branch.
+guest clones OWNER/NAME into /home/agent/work/<task> with a token the broker mints for
+that repository alone, the command runs in the clone as the agent account, and the work
+leaves as refs/heads/agent/<task>, pushed with a fresh token the broker mints for the
+same task and repository just before the push, because the clone's token lives one
+hour. That token is then revoked. Nothing reaches the host until the operator merges a
+pull request. It refuses to start when the broker is unreachable or the repository is
+not on the broker's allowlist, and it takes one repository: one token, one repository,
+one branch.
 
 The model gateway has no hardcoded vendor: it forwards to whatever --model-upstream
 names and authenticates with the secret --model-key-env names. It speaks the

@@ -278,21 +278,12 @@ const handle = async (request, response) => {
         });
         return;
       }
-      // Revoking the superseded token in the same operation keeps live credentials from
-      // accumulating.
-      issued.delete(task);
-      try {
-        const revoked = await revoke(held.token);
-        console.error(
-          `REPLACE task=${task} repo=${held.repo} revoked=${revoked}`,
-        );
-      } catch (error) {
-        console.error(
-          `REPLACE task=${task} repo=${held.repo} failed: ${error.message}`,
-        );
-      }
     }
     try {
+      // The held entry stays in the table while the replacement is minted: a second run
+      // that asks in the meantime still sees a token it cannot present, and a mint that
+      // fails leaves the run that owns the token still holding it, so its teardown can
+      // revoke it.
       const minted = await mint(repo);
       issued.set(task, {
         token: minted.token,
@@ -302,6 +293,18 @@ const handle = async (request, response) => {
       console.error(
         `MINT task=${task} repo=${repo} expires=${minted.expires_at}`,
       );
+      if (held) {
+        try {
+          const revoked = await revoke(held.token);
+          console.error(
+            `REPLACE task=${task} repo=${held.repo} revoked=${revoked}`,
+          );
+        } catch (error) {
+          console.error(
+            `REPLACE task=${task} repo=${held.repo} failed: ${error.message}`,
+          );
+        }
+      }
       reply(response, 200, minted);
     } catch (error) {
       console.error(`FAIL task=${task} repo=${repo} ${error.message}`);
