@@ -20,6 +20,7 @@ set -uo pipefail
 fail=0
 
 pass() { printf 'PASS  %s\n' "$1"; }
+na() { printf 'N/A   %s\n' "$1"; }
 flunk() {
   printf 'FAIL  %s\n' "$1"
   fail=1
@@ -53,8 +54,9 @@ echo "headless: this gate changes none of them."
 
 # pmset_values <key>: every value the applied power configuration has for <key>,
 # as "<source>:<value>". `pmset -g custom` holds the per-source settings and
-# `pmset -g` the system-wide view, which is where `autorestart` lives; both are
-# read so a key that is only reported by one is still seen.
+# `pmset -g` the system-wide view, which is where `autorestart` lives when the
+# hardware exposes it; both are read so a key that is only reported by one is
+# still seen.
 pmset_values() {
   local key=$1
   {
@@ -72,6 +74,40 @@ all_values_are() {
   local values=$1 want=$2
   [[ -n "$values" ]] || return 1
   [[ -z "$(printf '%s\n' "$values" | awk -F: -v want="$want" '$2 != want')" ]]
+}
+
+# pmset_capabilities: the power settings this Mac's hardware exposes. A key that
+# is absent cannot be set on this machine at all, so the gate reports it as not
+# applicable rather than failing a value the hardware does not have.
+pmset_capabilities=$(pmset -g cap 2>/dev/null)
+
+pmset_exposed() {
+  printf '%s\n' "$pmset_capabilities" | awk -v key="$1" '
+    !/^[[:space:]]/ { next }
+    $1 == key { found = 1 }
+    END { exit !found }
+  '
+}
+
+# pmset_assert <key> <value> <assertion>: report the applied value of <key>, or
+# that the hardware does not expose it. When the hardware exposes the key and the
+# value is wrong, the assertion fails.
+pmset_assert() {
+  local key=$1 want=$2 assertion=$3 values
+  if [[ -z "$pmset_capabilities" ]]; then
+    flunk "$assertion (could not read the power settings this Mac exposes from pmset -g cap)"
+  elif ! pmset_exposed "$key"; then
+    na "$assertion (this Mac does not expose $key, so the hardware cannot be set to it)"
+  else
+    values=$(pmset_values "$key")
+    if [[ -z "$values" ]]; then
+      flunk "$assertion (pmset named no $key setting to read)"
+    elif all_values_are "$values" "$want"; then
+      pass "$assertion"
+    else
+      flunk "$assertion ($key is ${values//$'\n'/ })"
+    fi
+  fi
 }
 
 # file_owner and file_mode: the packaged binary puts GNU coreutils on PATH, where
@@ -124,32 +160,9 @@ sshd_t_value() {
   printf '%s\n' "$sshd_t" | awk -v key="$1" 'tolower($1) == key { print tolower($2); exit }'
 }
 
-idle=$(pmset_values sleep)
-if [[ -z "$idle" ]]; then
-  flunk "the host never sleeps on an idle timer (pmset named no sleep setting to read)"
-elif all_values_are "$idle" 0; then
-  pass "the host never sleeps on an idle timer"
-else
-  flunk "the host never sleeps on an idle timer (${idle//$'\n'/ })"
-fi
-
-disks=$(pmset_values disksleep)
-if [[ -z "$disks" ]]; then
-  flunk "the disks never sleep on an idle timer (pmset named no disksleep setting to read)"
-elif all_values_are "$disks" 0; then
-  pass "the disks never sleep on an idle timer"
-else
-  flunk "the disks never sleep on an idle timer (${disks//$'\n'/ })"
-fi
-
-restart=$(pmset_values autorestart)
-if [[ -z "$restart" ]]; then
-  flunk "the host restarts after a power failure (pmset reports no autorestart setting on this Mac)"
-elif all_values_are "$restart" 1; then
-  pass "the host restarts after a power failure"
-else
-  flunk "the host restarts after a power failure (autorestart is off)"
-fi
+pmset_assert sleep 0 "the host never sleeps on an idle timer"
+pmset_assert disksleep 0 "the disks never sleep on an idle timer"
+pmset_assert autorestart 1 "the host restarts after a power failure"
 
 # OpenSSH's built-in default for both keywords is "yes", so a configuration that
 # names neither is a machine that still accepts a password. A Match block overrides

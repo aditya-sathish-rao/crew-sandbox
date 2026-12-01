@@ -213,8 +213,9 @@ $ crew-sandbox check model      # the key stays on the host
 $ crew-sandbox check broker     # one repo, one token, revoked at teardown
 $ crew-sandbox check redteam    # the adversary: seven ways out, all must fail
 $ crew-sandbox check headless   # what the host is set to: no idle sleep, restart after
-                                # a power cut, SSH serving with keys only, automatic sign-in,
-                                # and the two services loaded (no guest needed)
+                                # a power cut where the hardware exposes it, SSH serving
+                                # with keys only, automatic sign-in, and the two services
+                                # loaded (no guest needed)
 $ crew-sandbox check all        # every phase except headless, in one process
 ```
 
@@ -238,7 +239,9 @@ no input, and is therefore not part of `check all`. It reads the machine's real 
 sets nothing - most of what it reports belongs to `github:kunchenguid/headless`, and the
 two loaded services are this repository's. A green run there says what the machine is set
 to; it does not prove the machine survives a power cut, which stays a test someone runs by
-hand.
+hand. Where this Mac's hardware does not expose a power setting - `autorestart` on Apple
+Silicon, for example - the gate prints `N/A` for that line instead of failing a setting the
+machine cannot have.
 
 `check redteam` runs a script that attacks the boundary the way a prompt-injected agent
 would — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted
@@ -267,7 +270,8 @@ run prints. With one expected tool and every input supplied, `check all` prints 
 `model` is 22 rather than 12 because it re-runs the nine allowlist assertions through the
 keyed proxy: a run that proved the key stays home while the allowlist was wrong would
 report a boundary that does not exist. `toolchain` counts what the operator names, so its
-total is theirs.
+total is theirs. A power setting the hardware does not expose still prints one line, marked
+`N/A` rather than failed.
 
 ### A recorded run
 

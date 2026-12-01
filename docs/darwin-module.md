@@ -155,7 +155,7 @@ uses, so it reports on this machine rather than on a stand-in one:
 
 | Read | Assertion |
 | --- | --- |
-| `pmset -g custom`, `pmset -g` | the machine and its disks never sleep on an idle timer, and the machine restarts after a power failure |
+| `pmset -g custom`, `pmset -g`, `pmset -g cap` | the machine and its disks never sleep on an idle timer, and the machine restarts after a power failure where the hardware exposes `autorestart`; on Apple Silicon `pmset -g cap` does not list it, so the gate reports that line as not applicable |
 | `/etc/ssh/sshd_config` and its drop-ins, nested `Include`s included (effective values from `sshd -T` when it can run, otherwise from a parser that expands `Include`s and scans `Match` blocks; a `sshd -T` that rejects the configuration fails the gate), and `launchctl print system/com.openssh.sshd` | Remote Login is serving, and `PasswordAuthentication` and `KbdInteractiveAuthentication` (older hosts name it `ChallengeResponseAuthentication`) are off in the global section with no `Match` block turning either on, so SSH serves public keys only |
 | `defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser`, `fdesetup isactive` | who the login window signs in, and whether FileVault would stop that session from starting |
 | `/etc/kcpassword` | the stored password is there, root-owned and mode 0600, and is gone when automatic sign-in is off |
@@ -166,8 +166,8 @@ The labels are nix-darwin's default `launchd.labelPrefix` (`org.nixos`) plus the
 that sets a different `launchd.labelPrefix` must change the gate's constant too, or a
 running service will read as missing.
 
-Read it as a report, not a promise. It says what the machine is set to now; it does not
-prove the machine survives a power cut, and it does not pull the plug. That test stays the
-operator's: cut the power, leave it off for a minute, restore it, and confirm the machine
-answers and the guest still has its egress proxy. The gate is what makes that a short
-test instead of a hunt.
+Read it as a report, not a promise. It says what the machine is set to now; an `N/A` line
+means the hardware does not expose that setting. It does not prove the machine survives a
+power cut, and it does not pull the plug. That test stays the operator's: cut the power,
+leave it off for a minute, restore it, and confirm the machine answers and the guest still
+has its egress proxy. The gate is what makes that a short test instead of a hunt.

@@ -83,11 +83,11 @@ check phases:
   (default: guest)
 
 headless is the host-readiness gate. It reports what the machine it runs on is
-set to - never sleep, restart after a power loss, key-only SSH, automatic
-sign-in - and whether this repository's two services are loaded in the login
-session. Most of those settings belong to github:kunchenguid/headless; the gate
-reads them back and changes none of them. It needs no guest and is not part of
-all.
+set to - never sleep, restart after a power loss where the hardware exposes it,
+key-only SSH, automatic sign-in - and whether this repository's two services are
+loaded in the login session. Most of those settings belong to
+github:kunchenguid/headless; the gate reads them back and changes none of them.
+It needs no guest and is not part of all.
 
 The guest sees nothing of the host unless --workspace is given. That is the
 boundary: a workspace mount is the one deliberate exception, and it is read-only

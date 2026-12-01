@@ -57,9 +57,10 @@ usage: crew-sandbox check <phase>
   broker     one repo, one token, revocable, and the default branch refuses it
   redteam    the adversary: seven ways out, all of which must fail
   headless   what the host is actually set to - sleep, restart after a power
-             cut, key-only SSH, automatic sign-in - and whether this
-             repository's two services are loaded in the login session
-             (host only; it needs no guest, and `all` skips it)
+             cut where the hardware exposes it, key-only SSH, automatic
+             sign-in - and whether this repository's two services are loaded
+             in the login session (host only; it needs no guest, and `all`
+             skips it)
   all        every phase above except headless, in one run
 EOF
 }
