@@ -90,8 +90,10 @@ file_owner() {
 # password back on, which `sshd -T` resolves only for a connection it is told
 # about. `sshd -T` is preferred for the effective values because it is the daemon
 # itself; it needs a host key, so an ephemeral one is made in a temp directory.
-# When `sshd -T` cannot run, the parser supplies the values too, and the verdict
-# says which source it used. A read that fails is a failure, not a partial answer.
+# When `sshd` or `ssh-keygen` is missing, the parser supplies the values too, and
+# the verdict says which source it used. When `sshd -T` runs and fails, the gate
+# fails with that reason instead of falling back, so a rejected configuration is
+# never reported as keys-only.
 sshd_settings=""
 if sshd_settings=$(bash "$sshd_auth" "$sshd_config"); then
   sshd_read=1

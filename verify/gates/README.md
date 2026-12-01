@@ -37,10 +37,10 @@ expects on the default branch; it is applied by hand, once per repository.
 `headless` is the one gate whose subject is the host rather than the guest, so it needs no
 VM and is not part of `check all`: a host can run every boundary gate without being
 configured as a crew host. Run it after each `darwin-rebuild switch`. Its SSH verdict
-takes the effective values from `sshd -T` when it is available and from `sshd-auth.sh`
-otherwise, and always uses `sshd-auth.sh` to expand the `Include`s and scan `Match` blocks,
-so the configuration is read the way the daemon reads it; the same line checks that Remote
-Login is serving.
+takes the effective values from `sshd -T` when `sshd` and `ssh-keygen` are present and from
+`sshd-auth.sh` when they are not; it always uses `sshd-auth.sh` to expand the `Include`s and
+scan `Match` blocks, and a `sshd -T` that runs and fails is a failure, not a reason to fall
+back. The same line checks that Remote Login is serving.
 
 It takes no input and changes nothing: it reads the configuration and services macOS itself
 uses, so it reports on this machine rather than on a stand-in one. Most of what it reports -

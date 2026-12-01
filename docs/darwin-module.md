@@ -156,7 +156,7 @@ uses, so it reports on this machine rather than on a stand-in one:
 | Read | Assertion |
 | --- | --- |
 | `pmset -g custom`, `pmset -g` | the machine and its disks never sleep on an idle timer, and the machine restarts after a power failure |
-| `/etc/ssh/sshd_config` and its drop-ins, nested `Include`s included (read through `sshd -T` when it is available, and through a parser that expands `Include`s and scans `Match` blocks), and `launchctl print system/com.openssh.sshd` | Remote Login is serving, and `PasswordAuthentication` and `KbdInteractiveAuthentication` (older hosts name it `ChallengeResponseAuthentication`) are off in the global section with no `Match` block turning either on, so SSH serves public keys only |
+| `/etc/ssh/sshd_config` and its drop-ins, nested `Include`s included (effective values from `sshd -T` when it can run, otherwise from a parser that expands `Include`s and scans `Match` blocks; a `sshd -T` that rejects the configuration fails the gate), and `launchctl print system/com.openssh.sshd` | Remote Login is serving, and `PasswordAuthentication` and `KbdInteractiveAuthentication` (older hosts name it `ChallengeResponseAuthentication`) are off in the global section with no `Match` block turning either on, so SSH serves public keys only |
 | `defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser`, `fdesetup isactive` | who the login window signs in, and whether FileVault would stop that session from starting |
 | `/etc/kcpassword` | the stored password is there, root-owned and mode 0600, and is gone when automatic sign-in is off |
 | `launchctl print gui/$(id -u)/org.nixos.crew-sandbox-proxy` and `.../org.nixos.crew-sandbox-broker` | this repository's two services are loaded in the login session |

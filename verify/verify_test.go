@@ -64,11 +64,11 @@ func TestStageShipsEveryRunner(t *testing.T) {
 }
 
 // TestSshdAuthReadsWhatSshdReads executes the reader behind the headless gate's
-// keys-only verdict. The expectations come from sshd_config(5) and from the
-// daemon's own `sshd -T`: keywords are case-insensitive, `Include` and `Include=`
-// pull a file in at that line, the first value wins across the deprecated
-// `ChallengeResponseAuthentication` spelling, and a `Match` block (including
-// `Match all`) overrides the global section for the connections it covers.
+// keys-only verdict. The expectations come from sshd_config(5): keywords are
+// case-insensitive, `Include` and `Include=` pull a file in at that line, the first
+// value wins across the deprecated `ChallengeResponseAuthentication` spelling, and a
+// `Match` block (including `Match all`) overrides the global section for the
+// connections it covers.
 func TestSshdAuthReadsWhatSshdReads(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash is not on PATH")

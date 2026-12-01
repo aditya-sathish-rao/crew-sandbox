@@ -173,10 +173,10 @@ binary, so the gates that run are the gates that were built.
 | all of the above, adversarially | `redteam` | seven scripted attacks — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted hooks — each blocked with the evidence printed |
 | Phase 0 the host is configured for it | `headless` | reads back, without changing anything: no idle sleep (machine and disks), restart after a power failure, SSH serving with keys only (Remote Login on and the effective configuration free of password sign-in), who the login window signs in and whether FileVault would stop that session starting, that `/etc/kcpassword` is root-owned mode 0600 when automatic sign-in is on and absent when it is off, and that both user agents are loaded under their `org.nixos.*` labels |
 
-`check all` runs every guest phase in one process, because a boundary that holds in
-isolation can still fail in combination. `headless` is the one phase outside it: its
-subject is the host's own configuration rather than the guest, it needs no VM, and it is
-run once per host after `darwin-rebuild switch`.
+`check all` runs every phase except `headless` in one process, because a boundary that
+holds in isolation can still fail in combination. `headless` is the one phase outside it:
+its subject is the host's own configuration rather than the guest, it needs no VM, and it
+is run once per host after `darwin-rebuild switch`.
 
 The gate is told the facts it cannot know — the fleet's tools, the model provider's base
 URL, the App ID, the allowlists — because none of them belongs to this repository. A phase
