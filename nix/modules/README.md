@@ -68,7 +68,8 @@ what launchd would actually be given, because a misspelled option or a bad
   the label `crew-sandbox check headless` asks launchd for
 - `RunAtLoad`, and `KeepAlive.SuccessfulExit = false` (restart on failure only)
 - the provider and the key's Secret Name reach the proxy as flags, not baked in
-- the App ID and port reach the broker, on its own listener
+- the App ID and socket path reach the broker, on its own listener, and nothing
+  passes it a TCP port
 - the log directory is created at activation, since launchd will not create it
 - the host's own `power.*` options and `system.defaults.loginwindow.autoLoginUser` are
   left to the headless module

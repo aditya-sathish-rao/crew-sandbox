@@ -50,7 +50,7 @@ let
     };
     broker = {
       appID = "123";
-      port = 3129;
+      socketPath = "/Users/operator/Library/Application Support/crew-sandbox/broker.sock";
     };
     proxy.extraArgs = [
       "--model-token-file"
@@ -122,7 +122,16 @@ let
 
     # The App ID is public configuration, so it is a flag rather than a secret.
     "the broker names its app id" = lib.hasInfix "--app-id 123" (joined brokerArgs);
-    "the broker listens on its own port" = lib.hasInfix "--port 3129" (joined brokerArgs);
+
+    # The socket is the broker's authentication, so the flag that names it is the
+    # difference between a mint for the operator's account and a mint for anyone on
+    # the machine. The path is asserted whole, not just the flag, because a socket
+    # outside the primary user's home would be an account boundary in the wrong place.
+    "the broker listens on its own socket" =
+      lib.hasInfix "--socket /Users/operator/Library/Application Support/crew-sandbox/broker.sock" (
+        joined brokerArgs
+      );
+    "the broker has no TCP port" = !(lib.hasInfix "--port" (joined brokerArgs));
 
     # Each service has one argument: the wrapper, which carries the flags. A
     # hand-built multi-argument list is how a quoting bug gets in.

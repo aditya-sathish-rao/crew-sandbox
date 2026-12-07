@@ -75,8 +75,8 @@ let
   brokerArgs = [
     "--app-id"
     cfg.broker.appID
-    "--port"
-    (toString cfg.broker.port)
+    "--socket"
+    cfg.broker.socketPath
   ]
   ++ lib.optionals (cfg.broker.reposAllow != null) [
     "--repos-allow"
@@ -250,12 +250,17 @@ in
         '';
       };
 
-      port = lib.mkOption {
-        type = lib.types.port;
-        default = 3129;
+      socketPath = lib.mkOption {
+        type = lib.types.str;
+        default = "${config.system.primaryUserHome}/Library/Application Support/crew-sandbox/broker.sock";
+        defaultText = lib.literalExpression ''"''${system.primaryUserHome}/Library/Application Support/crew-sandbox/broker.sock"'';
         description = ''
-          The broker's listen port. The guest's firewall deliberately does not
-          open it, so a crewmate cannot mint itself a token.
+          The Unix domain socket the broker listens on. It is the broker's
+          authentication: the broker makes the directory 0700 and the socket 0600,
+          so the kernel refuses a caller running as any other account at connect.
+          The default sits under the primary user's home because the boundary is
+          account-to-account. Keep it short: `sun_path` is 104 bytes on darwin,
+          and the broker refuses a longer path rather than failing inside `bind`.
         '';
       };
 

@@ -84,6 +84,7 @@ Two consequences follow, and they are the whole answer to step 6:
 | `proxy.upstream` | `""` | Empty disables the gateway; there is no default vendor. |
 | `proxy.keySecret` | `CREW_MODEL_KEY` | The vault Secret Name, not the key. |
 | `broker.appID` | `""` | Public configuration, not a secret; empty means no broker, with a warning. |
+| `broker.socketPath` | `$HOME/Library/Application Support/crew-sandbox/broker.sock` | The broker's Unix socket. Its directory is 0700 and the socket 0600, so the kernel refuses a caller under another account at connect. There is no TCP port. |
 
 `checks.darwin` evaluates a real `darwinSystem` and asserts what launchd would receive, so a
 bad option or `ProgramArguments` type fails `nix flake check` instead of surfacing at

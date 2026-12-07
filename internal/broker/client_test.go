@@ -3,23 +3,39 @@ package broker
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
+	"path/filepath"
 	"testing"
 )
 
+// serveOnSocket runs handler on a Unix socket and returns its path. The client dials
+// a socket, not a port, because that is what authenticates it to the broker; a test
+// that served over TCP would be testing an endpoint the broker no longer has.
+func serveOnSocket(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	socket := filepath.Join(shortTempDir(t), "broker.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: handler}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	return socket
+}
+
 func TestRevokeAll(t *testing.T) {
-	server := httptest.NewServer(
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	socket := serveOnSocket(t, http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost || r.URL.Path != "/revoke-all" {
 				t.Errorf("got %s %s, want POST /revoke-all", r.Method, r.URL.Path)
 			}
 			_, _ = io.WriteString(w, `{"tasks":3,"revoked":2}`)
-		}),
-	)
-	defer server.Close()
+		},
+	))
 
-	got, err := RevokeAll(context.Background(), server.URL)
+	got, err := RevokeAll(context.Background(), socket)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,14 +45,13 @@ func TestRevokeAll(t *testing.T) {
 }
 
 func TestRevokeAllReportsError(t *testing.T) {
-	server := httptest.NewServer(
-		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	socket := serveOnSocket(t, http.HandlerFunc(
+		func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "broker is broken", http.StatusInternalServerError)
-		}),
-	)
-	defer server.Close()
+		},
+	))
 
-	if _, err := RevokeAll(context.Background(), server.URL); err == nil {
+	if _, err := RevokeAll(context.Background(), socket); err == nil {
 		t.Fatal("RevokeAll succeeded on a 500 response")
 	}
 }
