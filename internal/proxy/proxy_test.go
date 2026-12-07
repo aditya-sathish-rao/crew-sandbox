@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -291,4 +293,190 @@ func TestGatewayAcceptsEveryConfiguredToken(t *testing.T) {
 	if code := status(t, modelBase+"/models", "neither"); code != http.StatusUnauthorized {
 		t.Fatalf("model route with an unknown token = %d, want 401", code)
 	}
+}
+
+// A model token that is not set at all must not crash the script: no token means
+// the gateway is disabled, and --selftest, which needs no token, still runs. The Go
+// seam always sets CREW_MODEL_TOKEN, even to an empty value, so only a direct run
+// with the variable removed proves it. CREW_MODEL_TOKEN is a prefix of
+// CREW_MODEL_TOKENS, so one check removes both.
+func TestSelfTestRunsWithoutModelToken(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not on PATH")
+	}
+	path := filepath.Join(t.TempDir(), "proxy.mjs")
+	if err := os.WriteFile(path, script, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := make([]string, 0, len(os.Environ()))
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "CREW_MODEL_TOKEN") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	cmd := exec.Command("node", path, "--selftest")
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("proxy --selftest with no model token set: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "selftest: ok") {
+		t.Fatalf("selftest printed no results:\n%s", out)
+	}
+}
+
+// syncBuffer is a child process's stderr that the test can read while the child
+// writes it, without a data race.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// startProxy starts the proxy with the given allowlist and extra arguments on two
+// free loopback ports, and returns its egress port and its log. The allowlist names
+// a public address rather than a hostname, so the CONNECT route can be driven with
+// no resolver and no network: address in, address out.
+func startProxy(t *testing.T, allow string, extraArgs ...string) (int, *syncBuffer) {
+	t.Helper()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not on PATH")
+	}
+	egressPort, modelPort := freePortPair(t)
+	p, err := Command(context.Background(), Config{
+		Allow:     []byte(allow),
+		Port:      egressPort,
+		ModelPort: modelPort,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Cleanup)
+	p.Cmd.Args = append(p.Cmd.Args, extraArgs...)
+	log := &syncBuffer{}
+	p.Cmd.Stderr = log
+	if err := p.Cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = p.Cmd.Process.Kill()
+		_ = p.Cmd.Wait()
+	})
+	waitForLog(t, log, "egress listening")
+	return egressPort, log
+}
+
+func waitForLog(t *testing.T, log *syncBuffer, want string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(log.String(), want) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%q never appeared in the proxy log:\n%s", want, log.String())
+}
+
+func dialProxy(t *testing.T, port int) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial the proxy: %v", err)
+	}
+	return conn
+}
+
+// connectTunnel opens a CONNECT tunnel and returns the proxy's answer. Nothing is
+// forwarded upstream until a ClientHello arrives, so the tunnel is established and
+// then silent, which is the state the limits below are about.
+func connectTunnel(t *testing.T, conn net.Conn, target string) string {
+	t.Helper()
+	request := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var answer strings.Builder
+	buf := make([]byte, 1)
+	for !strings.HasSuffix(answer.String(), "\r\n\r\n") {
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("read the CONNECT answer: %v (got %q)", err, answer.String())
+		}
+		answer.Write(buf[:n])
+	}
+	return answer.String()
+}
+
+// expectClosed reports whether the peer closed the connection rather than leaving it
+// open. A refusal at accept shows up as EOF here, with no HTTP answer at all.
+func expectClosed(t *testing.T, conn net.Conn, within time.Duration) {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(within)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("the proxy left the connection open")
+	} else if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the connection was still open after %s", within)
+	}
+}
+
+// A tunnel that is established and then says nothing is the cheapest way to hold a
+// host socket and a descriptor. The handshake deadline is the bound; the test
+// shortens it through the flag so the assertion does not take ten seconds, and the
+// shipped default is the same mechanism.
+func TestTunnelHandshakeDeadline(t *testing.T) {
+	port, log := startProxy(t, "1.1.1.1\n", "--handshake-timeout-ms", "250")
+	conn := dialProxy(t, port)
+	defer conn.Close()
+
+	answer := connectTunnel(t, conn, "1.1.1.1:443")
+	if !strings.Contains(answer, "200") {
+		t.Fatalf("CONNECT was refused: %q", answer)
+	}
+	// The 200 is written before the ClientHello is read, so the client now holds an
+	// open tunnel and sends nothing.
+	expectClosed(t, conn, 5*time.Second)
+	waitForLog(t, log, "handshake-timeout")
+}
+
+// The connection cap is what stops one guest from opening thousands of tunnels. The
+// test shortens it to two so the assertion is about the rule, not about 256 sockets.
+func TestConnectionCapRefusesExtraConnections(t *testing.T) {
+	port, log := startProxy(t, "1.1.1.1\n", "--max-connections", "2")
+
+	held := make([]net.Conn, 0, 2)
+	defer func() {
+		for _, conn := range held {
+			conn.Close()
+		}
+	}()
+	for i := 0; i < 2; i++ {
+		conn := dialProxy(t, port)
+		held = append(held, conn)
+		if answer := connectTunnel(t, conn, "1.1.1.1:443"); !strings.Contains(answer, "200") {
+			t.Fatalf("tunnel %d was refused below the cap: %q", i+1, answer)
+		}
+	}
+
+	extra := dialProxy(t, port)
+	defer extra.Close()
+	expectClosed(t, extra, 5*time.Second)
+	waitForLog(t, log, "connections 2 reached")
 }

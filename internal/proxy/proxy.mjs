@@ -51,8 +51,12 @@ if (!allowFile && !selftest) {
 // and CREW_MODEL_TOKENS the rest, newline-separated, so a single-token start is
 // unchanged.
 const modelKey = process.env.CREW_MODEL_KEY;
+// A variable that is not set is the same as one that is set to nothing: no token,
+// so the gateway stays disabled. Reading .trim() off undefined instead crashed the
+// whole script before it could decide anything, including in the self-test, which
+// needs no token at all.
 const modelTokens = [
-  process.env.CREW_MODEL_TOKEN,
+  ...(process.env.CREW_MODEL_TOKEN ? [process.env.CREW_MODEL_TOKEN] : []),
   ...(process.env.CREW_MODEL_TOKENS ?? "").split("\n"),
 ]
   .map((token) => token.trim())
@@ -86,37 +90,95 @@ const isAllowedHost = (hostname) => {
 // Anything else is a service the guest has no business reaching.
 const isAllowedPort = (portNumber) => portNumber === 443 || portNumber === 80;
 
+// The guest is untrusted, so the proxy has to bound what one guest can hold, and a
+// stalled or malicious client is the cheap way to hold host resources. Three limits,
+// all on the egress listener, because that is the one a guest's tunnels arrive on:
+//
+//   handshake: the 200 is written before the ClientHello is read, so a client that
+//     opens a CONNECT and then says nothing holds a host socket and a descriptor for
+//     as long as it likes. A client on the host's own loopback sends its ClientHello
+//     within milliseconds, so ten seconds is orders of magnitude of headroom and
+//     still bounds a stalled one. The same deadline applies to a connection that
+//     never sends a request line at all, which is the same abuse one step earlier.
+//   idle: a tunnel that moves no byte in either direction for five minutes is not
+//     doing work, and killing it frees the slot. A client that was merely idle
+//     reconnects and pays one handshake, which is cheaper than an unbounded socket.
+//   connections: a guest running a fleet is a few dozen sockets, not thousands. 256
+//     is far above a healthy guest and still bounded, so a guest cannot exhaust the
+//     host's descriptors or the kernel's socket table.
+//
+// Each refusal is logged like every other decision, so a guest that trips a limit is
+// visible rather than silent. The values are flags because a limit that cannot be
+// shortened is a limit no test can exercise.
+const handshakeDeadline = Number(flag("--handshake-timeout-ms", "10000"));
+const idleTimeout = Number(flag("--idle-timeout-ms", "300000"));
+const maxConnections = Number(flag("--max-connections", "256"));
+
+// armDeadline sets what this socket's next timeout does, and for how long. One
+// 'timeout' listener is attached per socket at accept and reads the action from the
+// socket, because a second setTimeout() call re-arms the timer but does not replace
+// the listener: one stalled connection would then be logged and acted on twice.
+// Zero disables the deadline.
+const armDeadline = (socket, ms, action) => {
+  socket.deadline = ms > 0 ? action : null;
+  socket.setTimeout(ms);
+};
+
 // SSRF guard. An allowlisted *name* is not an allowlisted *address*: the name can
 // resolve to the host's own loopback, to a private range, or to a link-local
 // metadata endpoint, and a name that resolved safely when it was checked can be
 // re-pointed before the connection is made. So the address is resolved once here,
 // checked, and then connected to directly - the connect never resolves the name
 // again, which is what closes the rebinding window rather than narrowing it.
-const isBlockedIPv4 = (address) => {
-  const [a, b] = address.split(".").map(Number);
-  if (a === 0 || a === 10 || a === 127) return true; // this host, private, loopback
-  if (a === 100 && b >= 64 && b <= 127) return true; // carrier-grade NAT
-  if (a === 169 && b === 254) return true; // link-local, incl. cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // private
-  if (a === 192 && b === 168) return true; // private
-  if (a >= 224) return true; // multicast, reserved, broadcast
-  return false;
-};
+//
+// net.BlockList rather than a hand-rolled parse of the string. One address has many
+// spellings, and a prefix test only recognized the spellings it was written for:
+// `::ffff:127.0.0.1` was refused while `::ffff:7f00:1` was the same address and got
+// through. BlockList compares parsed bytes, and it matches an IPv4-mapped IPv6
+// address against the IPv4 rules, so every rule below holds for the mapped form
+// without being written twice.
+const blockedAddresses = new net.BlockList();
+// This host, private ranges, loopback, and the metadata endpoint.
+blockedAddresses.addSubnet("0.0.0.0", 8, "ipv4");
+blockedAddresses.addSubnet("10.0.0.0", 8, "ipv4");
+blockedAddresses.addSubnet("100.64.0.0", 10, "ipv4"); // carrier-grade NAT
+blockedAddresses.addSubnet("127.0.0.0", 8, "ipv4");
+blockedAddresses.addSubnet("169.254.0.0", 16, "ipv4"); // link-local, cloud metadata
+blockedAddresses.addSubnet("172.16.0.0", 12, "ipv4");
+blockedAddresses.addSubnet("192.168.0.0", 16, "ipv4");
+// RFC 2544 benchmarking space. It is not a public destination and no allowlisted
+// host resolves into it in a correct setup, so refusing it costs nothing legitimate
+// while removing a range that policy routing or a VPN's fake-IP DNS plane can point
+// somewhere real.
+blockedAddresses.addSubnet("198.18.0.0", 15, "ipv4");
+// Multicast, reserved, and broadcast.
+blockedAddresses.addSubnet("224.0.0.0", 4, "ipv4");
+// Unspecified, loopback, and the deprecated IPv4-compatible form, which embeds an
+// IPv4 destination that the IPv4 rules cannot see inside an IPv6 spelling.
+blockedAddresses.addSubnet("::", 96, "ipv6");
+blockedAddresses.addSubnet("fe80::", 10, "ipv6"); // link-local
+blockedAddresses.addSubnet("fc00::", 7, "ipv6"); // unique local
+// Transition and translation prefixes that carry an IPv4 address inside them: NAT64
+// (well-known and local-use), 6to4 and Teredo. A peer that speaks one of these
+// reaches the IPv4 address it embeds, so the prefix is refused rather than trusted
+// to mean something else than the address this check cannot see.
+blockedAddresses.addSubnet("64:ff9b::", 96, "ipv6");
+blockedAddresses.addSubnet("64:ff9b:1::", 48, "ipv6");
+blockedAddresses.addSubnet("2002::", 16, "ipv6"); // 6to4, deprecated by RFC 7526
+blockedAddresses.addSubnet("2001::", 32, "ipv6"); // Teredo
 
-const isBlockedAddress = (address) => {
-  if (net.isIPv4(address)) return isBlockedIPv4(address);
-  const lower = address.toLowerCase();
-  if (lower === "::" || lower === "::1") return true;
-  if (lower.startsWith("::ffff:")) return isBlockedIPv4(lower.slice(7));
-  const first = lower.split(":")[0];
-  if (/^fe[89ab]/.test(first)) return true; // link-local
-  if (/^f[cd]/.test(first)) return true; // unique local
-  return false;
-};
+// A string the address library cannot parse is not an address this proxy can allow,
+// so it is refused rather than falling through as unblocked.
+const isBlockedAddress = (address) =>
+  net.isIP(address) === 0 ||
+  blockedAddresses.check(address, net.isIPv6(address) ? "ipv6" : "ipv4");
 
-// resolveAllowed returns { address } or { reason }. Every address a name resolves to
-// has to be permitted, not just the one that would be connected to: a name with one
-// public and one private answer is a trick, not a coincidence.
+// resolveAllowed returns { addresses } or { reason }. Every address a name resolves
+// to has to be permitted, not just the one that would be connected to: a name with
+// one public and one private answer is a trick, not a coincidence. All permitted
+// answers come back, in resolver order, because the caller tries them in order and
+// an IPv6-first answer on a host with no IPv6 route is a normal pair of answers
+// rather than a trick.
 const resolveAllowed = async (hostname) => {
   let addresses;
   if (net.isIP(hostname)) {
@@ -133,7 +195,46 @@ const resolveAllowed = async (hostname) => {
   if (addresses.length === 0) return { reason: "no-address" };
   const blocked = addresses.find(isBlockedAddress);
   if (blocked) return { reason: `blocked-address ${blocked}` };
-  return { address: addresses[0] };
+  return { addresses };
+};
+
+// connectOne attempts a single address. A connection attempt gets the handshake
+// deadline as its own bound: an address that is filtered somewhere in the path can
+// sit in SYN retries for over a minute instead of refusing, and that wait is what a
+// fallback must not inherit.
+const connectOne = (address, port, connect) =>
+  new Promise((resolve, reject) => {
+    const socket = connect(port, address);
+    socket.setTimeout(handshakeDeadline, () => {
+      socket.destroy();
+      reject(new Error("connect-timeout"));
+    });
+    socket.once("error", (error) => {
+      socket.destroy();
+      reject(error);
+    });
+    socket.once("connect", () => {
+      socket.setTimeout(0);
+      resolve(socket);
+    });
+  });
+
+// connectAllowed tries the checked addresses in the order the resolver returned them
+// until one accepts. Every address already passed isBlockedAddress, so falling
+// through to the next one cannot reach a destination the block list refuses; it only
+// stops one unreachable answer from failing a connection a later answer would carry.
+// The connector is a parameter so the self-test can drive the fallback without a
+// network or a routing table.
+const connectAllowed = async (addresses, port, connect = net.connect) => {
+  let lastError;
+  for (const address of addresses) {
+    try {
+      return await connectOne(address, port, connect);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError ?? new Error("no-address");
 };
 
 const log = (decision, target, from) =>
@@ -433,6 +534,17 @@ const handleModel = (request, response) => {
   log("ALLOW", `model ${label}`, from);
 };
 
+// A request whose destination is already connected goes through an agent of its own
+// with createConnection handing back that socket, so the HTTP client never resolves
+// the name. The agent is per request and keep-alive is off, so nothing is pooled: a
+// pooled socket keyed on host and port would let one destination's connection answer
+// a request meant for another.
+const agentFor = (socket) => {
+  const agent = new http.Agent({ keepAlive: false, maxSockets: 1 });
+  agent.createConnection = () => socket;
+  return agent;
+};
+
 // handleEgress is the plain-HTTP route. Async because the destination has to be
 // resolved and checked before anything connects.
 const handleEgress = async (req, res) => {
@@ -457,7 +569,7 @@ const handleEgress = async (req, res) => {
   }
 
   const resolved = await resolveAllowed(target.hostname);
-  if (!resolved.address) {
+  if (!resolved.addresses) {
     log("DENY", `${target.hostname}:${targetPort} ${resolved.reason}`, from);
     res.writeHead(403).end();
     return;
@@ -470,14 +582,34 @@ const handleEgress = async (req, res) => {
   const headers = stripHopByHop(req.headers);
   headers.host = target.host;
 
-  log("ALLOW", `${target.hostname}:${targetPort} -> ${resolved.address}`, from);
+  // The same connect rule as the tunnel: every address was checked, and the first
+  // one that answers is the one the request goes to. The request is then handed a
+  // socket that is already connected to a checked address, so it never asks the
+  // resolver for the name a second time either.
+  let connected;
+  try {
+    connected = await connectAllowed(resolved.addresses, targetPort);
+  } catch (error) {
+    log(
+      "DENY",
+      `${target.hostname}:${targetPort} connect-failed ${error.code ?? error.message}`,
+      from,
+    );
+    res.writeHead(502).end();
+    return;
+  }
+  log(
+    "ALLOW",
+    `${target.hostname}:${targetPort} -> ${connected.remoteAddress}`,
+    from,
+  );
   const upstream = http.request(
     {
-      host: resolved.address,
       port: targetPort,
       method: req.method,
       path: `${target.pathname}${target.search}`,
       headers,
+      agent: agentFor(connected),
     },
     (upstreamResponse) => {
       res.writeHead(upstreamResponse.statusCode, upstreamResponse.headers);
@@ -492,11 +624,45 @@ const handleEgress = async (req, res) => {
 };
 
 const server = http.createServer((req, res) => {
+  // The request has arrived, so the connection has said something coherent: the
+  // header deadline no longer applies to it, and the request itself is bounded by
+  // the upstream and by Node's own request timeout.
+  armDeadline(req.socket, 0);
   // A rejection inside an async handler would otherwise be unhandled and take the
   // proxy down, which is a denial of service for every other tunnel.
   handleEgress(req, res).catch(() => {
     if (res.headersSent) res.destroy();
     else res.writeHead(502).end();
+  });
+});
+
+// The connection cap and the header deadline sit at accept, before anything is
+// forwarded, so a client that never names a destination is refused or dropped
+// without touching a host socket.
+let openConnections = 0;
+server.on("connection", (socket) => {
+  const from = socket.remoteAddress;
+  if (openConnections >= maxConnections) {
+    log("DENY", `connections ${maxConnections} reached`, from);
+    socket.destroy();
+    return;
+  }
+  openConnections += 1;
+  socket.on("close", () => {
+    openConnections -= 1;
+  });
+  socket.on("timeout", () => {
+    const action = socket.deadline;
+    socket.deadline = null;
+    if (action) action();
+  });
+  // A connection that sends no request line at all is the CONNECT-with-no-
+  // ClientHello abuse one step earlier. Whichever handler takes the socket over
+  // replaces this with the deadline that fits: the CONNECT route re-arms it for the
+  // ClientHello, and the plain-HTTP route clears it.
+  armDeadline(socket, handshakeDeadline, () => {
+    log("DENY", "header-timeout no-request", from);
+    socket.destroy();
   });
 });
 
@@ -513,24 +679,45 @@ const modelServer = http.createServer((req, res) => {
 });
 
 // tunnel: hand an already-validated first flight to the upstream and splice.
-const tunnel = (target, socket, firstFlight, sni, from, address) => {
+const tunnel = async (target, socket, firstFlight, sni, from, addresses) => {
+  let upstream;
+  try {
+    upstream = await connectAllowed(addresses, target.port);
+  } catch (error) {
+    log(
+      "DENY",
+      `tls ${target.hostname}:${target.port} connect-failed ${error.code ?? error.message}`,
+      from,
+    );
+    socket.destroy();
+    return;
+  }
+  // The client can give up while the upstream was being connected, and a socket that
+  // is already gone never emits the close that would tear the upstream down.
+  if (socket.destroyed) {
+    upstream.destroy();
+    return;
+  }
   log(
     "ALLOW",
-    `${target.hostname}:${target.port} -> ${address} sni=${sni}`,
+    `${target.hostname}:${target.port} -> ${upstream.remoteAddress} sni=${sni}`,
     from,
   );
-  // net.connect gets the address that was already resolved and checked, never the
-  // hostname: asking the resolver a second time is what DNS rebinding exploits.
-  const upstream = net.connect(target.port, address, () => {
-    upstream.write(firstFlight);
-    upstream.pipe(socket);
-    // pipe() resumes the socket, releasing anything that arrived while the
-    // handshake was being read and the tunnel was still being opened.
-    socket.pipe(upstream);
-  });
+  upstream.write(firstFlight);
+  upstream.pipe(socket);
+  // pipe() resumes the socket, releasing anything that arrived while the
+  // handshake was being read and the tunnel was still being opened.
+  socket.pipe(upstream);
   upstream.on("error", () => socket.destroy());
   upstream.on("close", () => socket.destroy());
   socket.on("close", () => upstream.destroy());
+  // Activity in either direction resets a socket timeout, so this fires only on a
+  // tunnel that has been silent both ways for the whole idle window.
+  armDeadline(socket, idleTimeout, () => {
+    log("DENY", `tls ${target.hostname}:${target.port} idle-timeout`, from);
+    socket.destroy();
+    upstream.destroy();
+  });
 };
 
 server.on("connect", async (req, socket, head) => {
@@ -558,7 +745,7 @@ server.on("connect", async (req, socket, head) => {
   } catch {
     resolved = { reason: "resolve-failed" };
   }
-  if (!resolved.address) {
+  if (!resolved.addresses) {
     deny(socket, "DENY", `${label} ${resolved.reason}`, from);
     return;
   }
@@ -580,6 +767,11 @@ server.on("connect", async (req, socket, head) => {
     socket.destroy();
   };
 
+  // The client will not send its ClientHello until the tunnel is established, and a
+  // tunnel that is established and then silent is the cheapest way to hold a host
+  // socket, so the wait for the handshake gets its own deadline.
+  armDeadline(socket, handshakeDeadline, () => refuse("handshake-timeout"));
+
   const onData = (chunk) => {
     if (decided) return;
     if (chunk.length > 0) buffered = Buffer.concat([buffered, chunk]);
@@ -597,13 +789,17 @@ server.on("connect", async (req, socket, head) => {
     const named = hello.sni.toLowerCase().replace(/\.$/, "");
     if (named !== expected) return refuse(`sni-mismatch ${named}`);
     decided = true;
+    // The handshake is in hand, so the wait is now the connect itself, which
+    // connectAllowed bounds per address. The tunnel arms the idle deadline once it
+    // is spliced.
+    armDeadline(socket, 0);
     // Pause before detaching the listener: a flowing stream with no `data`
     // handler discards what arrives, so anything the client sent after the
     // ClientHello would be lost. Paused, those bytes stay buffered and pipe()
     // resumes the stream into the upstream.
     socket.pause();
     socket.removeListener("data", onData);
-    tunnel(target, socket, buffered, named, from, resolved.address);
+    tunnel(target, socket, buffered, named, from, resolved.addresses);
   };
 
   socket.on("data", onData);
@@ -731,18 +927,39 @@ if (selftest) {
       `selftest: ${match ? "ok  " : "FAIL"} ${label} -> ${JSON.stringify(got)}`,
     );
   }
-  // The SSRF guard, on addresses and on names. These resolve through the system
-  // resolver but make no network connection: the question is only which answers the
-  // guard accepts, and a name that answers with loopback has to be refused or the
-  // allowlist names an address the guest must never reach.
+  // The block list, on every spelling of a blocked address and on the addresses
+  // that must stay allowed. Each case is an address this check has to answer, not a
+  // spelling it happens to recognize: the mapped and hex forms below are the same
+  // destination as the loopback above them.
   const addressCases = [
     ["loopback v4", "127.0.0.1", true],
     ["loopback v6", "::1", true],
+    ["loopback v4 as a mapped address", "::ffff:127.0.0.1", true],
+    ["loopback v4 as a mapped hex address", "::ffff:7f00:1", true],
+    ["loopback v6 written out in full", "0:0:0:0:0:0:0:1", true],
+    ["loopback through NAT64", "64:ff9b::7f00:1", true],
+    ["loopback through 6to4", "2002:7f00:1::", true],
     ["unspecified v4", "0.0.0.0", true],
+    ["unspecified v6", "::", true],
     ["link-local and cloud metadata", "169.254.169.254", true],
+    [
+      "the metadata address as a mapped address",
+      "::ffff:169.254.169.254",
+      true,
+    ],
     ["a private v4 range", "10.0.0.1", true],
+    ["a private v4 range", "172.20.0.1", true],
+    ["a private v4 range", "192.168.1.1", true],
+    ["carrier-grade NAT", "100.64.0.1", true],
     ["a private v6 range", "fd00::1", true],
+    ["link-local v6", "fe80::1", true],
+    ["benchmarking space", "198.18.0.1", true],
+    ["multicast", "224.0.0.1", true],
+    ["a string that is not an address", "not-an-address", true],
     ["a public address", "93.184.216.34", false],
+    ["a public address", "1.1.1.1", false],
+    ["a public v6 address", "2606:4700:4700::1111", false],
+    ["a public address as a mapped address", "::ffff:93.184.216.34", false],
   ];
   for (const [label, address, blocked] of addressCases) {
     const got = isBlockedAddress(address);
@@ -754,16 +971,72 @@ if (selftest) {
   }
   const localhost = await resolveAllowed("localhost");
   const localhostRefused =
-    !localhost.address && /^blocked-address /.test(localhost.reason ?? "");
+    !localhost.addresses && /^blocked-address /.test(localhost.reason ?? "");
   if (!localhostRefused) ok = false;
   console.error(
     `selftest: ${localhostRefused ? "ok  " : "FAIL"} a name that resolves to loopback -> ${JSON.stringify(localhost)}`,
   );
   const literalLoopback = await resolveAllowed("127.0.0.1");
-  const literalRefused = !literalLoopback.address;
+  const literalRefused = !literalLoopback.addresses;
   if (!literalRefused) ok = false;
   console.error(
     `selftest: ${literalRefused ? "ok  " : "FAIL"} a literal loopback address -> ${JSON.stringify(literalLoopback)}`,
+  );
+
+  // The connect falls back across the checked answers in resolver order. The
+  // connector here is faked, so this needs no network and no routing table: what it
+  // asserts is that an unreachable first answer does not end the attempt, that the
+  // next answer is tried, and that the socket handed back is the one that answered.
+  const attempted = [];
+  const fakeConnect = (port, address) => {
+    attempted.push(address);
+    const socket = new net.Socket();
+    socket.selftestAddress = address;
+    // The first answer is a public address that does not answer, the second is a
+    // public address that does: both pass the block list, so only reachability
+    // separates them.
+    setImmediate(() => {
+      if (address === "93.184.216.34") {
+        socket.emit(
+          "error",
+          Object.assign(new Error("unreachable"), {
+            code: "EHOSTUNREACH",
+          }),
+        );
+      } else {
+        socket.emit("connect");
+      }
+    });
+    return socket;
+  };
+  let fellBack = false;
+  let fellBackTo = null;
+  try {
+    const reached = await connectAllowed(
+      ["93.184.216.34", "1.1.1.1"],
+      443,
+      fakeConnect,
+    );
+    fellBackTo = reached.selftestAddress;
+    fellBack = fellBackTo === "1.1.1.1";
+    reached.destroy();
+  } catch {
+    fellBack = false;
+  }
+  const triedInOrder =
+    attempted.join(",") === "93.184.216.34,1.1.1.1"
+      ? " in order"
+      : " out of order";
+  if (!fellBack) ok = false;
+  console.error(
+    `selftest: ${fellBack ? "ok  " : "FAIL"} an unreachable first answer falls through to the next -> ${fellBackTo}${triedInOrder}`,
+  );
+  const noneAnswer = await connectAllowed(["93.184.216.34"], 443, fakeConnect)
+    .then(() => false)
+    .catch(() => true);
+  if (!noneAnswer) ok = false;
+  console.error(
+    `selftest: ${noneAnswer ? "ok  " : "FAIL"} no answer at all fails the connect`,
   );
 
   process.exit(ok ? 0 : 1);

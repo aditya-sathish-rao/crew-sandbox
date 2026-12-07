@@ -86,20 +86,48 @@ root-owned and not writable by `agent`.
 
 The host-side proxy is a CONNECT proxy on 127.0.0.1:3128. It admits only the
 hostnames in the egress allowlist — `internal/allowlist/egress-allow.example` unless
-`--egress-allow` supplies one — and only on ports 443 and 80. Two properties make the
-allowlist mean what it says:
+`--egress-allow` supplies one — and only on ports 443 and 80. Four properties make the
+allowlist mean what it says, and bound what a client can hold while using it:
 
 - **Plain HTTP:** the guest's `Host` header is discarded and set from the
   destination, so a request cannot be retargeted to another site on the same CDN
   address.
 - **Addresses, not just names:** the proxy resolves an allowlisted name itself and
   refuses the tunnel or request if any answer is loopback, link-local (including the
-  cloud metadata address), private, CGNAT or multicast, then connects to the address
-  it checked rather than the name. A name that resolved somewhere harmless and is
-  re-pointed before the connect therefore cannot reach the host - the connect never
-  asks the resolver a second time. The model gateway's upstream is exempt on purpose:
+  cloud metadata address), private, CGNAT or multicast, then connects to one of the
+  addresses it checked rather than to the name. A name that resolved somewhere
+  harmless and is re-pointed before the connect therefore cannot reach the host - the
+  connect never asks the resolver a second time. The check is `net.BlockList` over
+  parsed addresses rather than a string prefix test, so every spelling of a blocked
+  destination is refused: the IPv4-mapped forms (`::ffff:127.0.0.1`, `::ffff:7f00:1`),
+  the fully written-out form (`0:0:0:0:0:0:0:1`), and the transition prefixes that
+  carry an IPv4 address inside them (NAT64's `64:ff9b::/96` and `64:ff9b:1::/48`,
+  6to4's `2002::/16`, Teredo's `2001::/32`). A string the address library cannot
+  parse is refused rather than admitted. The benchmarking range 198.18.0.0/15 is
+  refused too:
+  it is not a public destination and no allowlisted host resolves into it in a correct
+  setup, while policy routing or a VPN's fake-IP DNS plane can point it at something
+  real. The checked addresses are then tried in resolver order until one connects, so
+  an IPv6-first answer on a host with no IPv6 route falls back to the next checked
+  answer instead of failing the tunnel - every answer still has to pass the check
+  before any of them is tried. The model gateway's upstream is exempt on purpose:
   it is operator configuration, and a model server on the operator's own loopback is a
   legitimate upstream.
+- **Bounded per connection:** the guest is untrusted, so what it can hold is bounded
+  even when every destination it names is allowed. The egress listener receives a
+  client's request headers within 10 seconds of accepting the connection, and reads
+  the ClientHello within 10 seconds of writing `200 Connection Established`; an
+  established tunnel that moves no byte in either direction for 5 minutes is closed;
+  and at most 256 connections may be open on the egress listener at once, with the
+  rest refused as they are accepted. Each refusal is logged like every other decision
+  (`header-timeout no-request`, `handshake-timeout`, `idle-timeout`,
+  `connections 256 reached`). Without these, a guest could open a CONNECT tunnel and
+  send nothing, or open thousands, and hold host sockets and descriptors for as long
+  as it liked - and because the proxy is the guest's only way out, that is a denial of
+  service for every command in the VM. The three limits are flags
+  (`--handshake-timeout-ms`, `--idle-timeout-ms`, `--max-connections`) so an operator
+  can tune them and a test can exercise them; the values above are the shipped
+  defaults. The model gateway is bounded separately, below.
 - **TLS:** the proxy reads the ClientHello and refuses the tunnel unless the SNI
   name is exactly the name that was allowed. A CONNECT proxy cannot see inside
   TLS, so without this check an allowlisted CDN address would reach any site
@@ -202,10 +230,13 @@ or `SKIP` per attempt rather than pass/fail, and `--redteam-log FILE` keeps the 
 one was found.
 
 The proxy and broker each carry a `--selftest` that runs without a VM: eight
-ClientHello parser cases for the proxy, and the signing path for the broker. Those are
-what `nix flake check` runs, along with the unit tests (which include `node --check` on
+ClientHello parser cases, a table of blocked and allowed addresses, and the connect
+fallback order for the proxy, and the signing path for the broker. Those are what
+`nix flake check` runs, along with the unit tests (which include `node --check` on
 both scripts) and a prettier check; the gates above are not, because
-a Nix build has no VM and no network.
+a Nix build has no VM and no network. The proxy's limits are covered by the unit
+tests, which shorten them through those flags and assert that a silent tunnel is
+closed and that a connection over the cap is refused.
 
 ## 5. Failures found during development
 
@@ -218,6 +249,23 @@ CDN address served any site behind that CDN, so the allowlist was effectively "a
 host on these CDNs". Fixed by parsing the ClientHello and requiring the SNI to equal
 the allowed name. A crafted handshake could also throw out of the socket handler and
 kill the proxy; the parse is now bounded and wrapped.
+
+**The address check only refused the spellings it was written for.** The SSRF guard
+was a hand-rolled prefix test over the address string. `::ffff:127.0.0.1` was
+refused, but `::ffff:7f00:1`, `0:0:0:0:0:0:0:1`, the NAT64 and 6to4 forms of
+loopback, and the RFC 2544 benchmarking range all passed it. Two of those were
+latent only because `getaddrinfo` normalizes and another check rejects colons, which
+is a fragile reason to trust a check. Fixed by replacing it with `net.BlockList`
+over parsed addresses, and by making the connection try every checked answer in
+order instead of only the first, so an IPv6-first answer on a host with no IPv6
+route no longer fails a tunnel a later answer would have carried.
+
+**A tunnel could be held open forever, and thousands at once.** The proxy wrote
+`200 Connection Established` before it read the ClientHello, and then waited with no
+deadline, so a guest could open a tunnel and send nothing and hold a host socket
+indefinitely; nothing capped how many connections it opened. Fixed with a handshake
+deadline, an idle timeout on established tunnels, and a connection cap, each logged
+when it refuses.
 
 **The broker port was open to the guest.** The firewall admitted 3129, and the
 broker authenticated no caller. Any crewmate could mint a GitHub token for any
