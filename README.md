@@ -149,6 +149,21 @@ The file must be readable by the account the proxy runs as. An unreadable or emp
 stops the proxy rather than starting a gateway that refuses every request while
 reporting healthy.
 
+### Cancelling a run
+
+Ctrl-C on `crew-sandbox run` ends the command in the guest, not only the local `limactl`.
+That is not what a no-pty ssh session does on its own: with no pty, sshd signals a
+session's process group when the connection drops only if the session owns one, so a
+cancelled `sleep 600` used to keep running in the guest for its full ten minutes.
+`run` therefore starts the command in a process group of its own, records that group,
+and a cancelled run ends it through a second `limactl` invocation before returning. If
+that cleanup fails, `run` says so on stderr rather than leaving an orphan silently.
+
+Two cases stay outside that guarantee, because the host has nothing left to run the
+cleanup with: a command that daemonises itself out of the recorded process group, and a
+host process killed with SIGKILL. Both leave the guest-side command running until it
+finishes; `crew-sandbox down` ends it immediately.
+
 ### Attaching to the guest
 
 `run` forces `--tty=false`, because its output is data an orchestrator reads. That makes
@@ -166,6 +181,10 @@ against a mount, so an instance created with a workspace stays attachable. The s
 is the Lima user, because that is the account Lima installs the instance key for; the
 session becomes `agent` through the same `sudo -n -u agent -H --` wrapper `run` uses, so
 attaching never hands out the administration account.
+
+Attach is also the one path that does not need the cancel cleanup described above: it
+allocates a pty, so the guest's sshd signals the session's process group when the
+connection goes away.
 
 ### Applying it to the guest
 

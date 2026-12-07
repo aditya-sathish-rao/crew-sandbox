@@ -9,8 +9,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestMountOverrideReadOnly(t *testing.T) {
@@ -103,8 +106,11 @@ func TestEveryGuestEntryPointWrapsAsAgent(t *testing.T) {
 	// ever added, this test is where it shows up as unwrapped.
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "argv.log")
+	countPath := filepath.Join(dir, "count.log")
 	path := filepath.Join(dir, "limactl")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logPath + "\nexit 0\n"
+	// One argv line per invocation would not do: RunIO's argv carries the
+	// supervisor script, which spans lines. The invocation is counted separately.
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logPath + "\nprintf 'call\\n' >> " + countPath + "\nexit 0\n"
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -115,18 +121,19 @@ func TestEveryGuestEntryPointWrapsAsAgent(t *testing.T) {
 	if err := g.RunIO(context.Background(), []string{"id", "-un"}, "", strings.NewReader(""), io.Discard, io.Discard); err != nil {
 		t.Fatalf("RunIO: %v", err)
 	}
+	count, err := os.ReadFile(countPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	logged, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("want two invocations, got %d: %q", len(lines), logged)
+	if got := len(strings.Fields(string(count))); got != 2 {
+		t.Fatalf("want two invocations, got %d: %q", got, logged)
 	}
-	for _, line := range lines {
-		if !strings.Contains(line, "sudo -n -u agent -H --") {
-			t.Fatalf("a guest command ran without the agent wrapper: %s", line)
-		}
+	if got := strings.Count(string(logged), "sudo -n -u agent -H --"); got != 2 {
+		t.Fatalf("want the agent wrapper on both invocations, got %d: %q", got, logged)
 	}
 
 	// Attach is the third entry point and does not go through limactl, so it needs its
@@ -265,6 +272,143 @@ func TestRunIOStreamsTheStreamsSeparately(t *testing.T) {
 	}
 	if strings.TrimSpace(stderr.String()) != "err" {
 		t.Errorf("stderr = %q, want err (stderr must survive a successful command)", stderr.String())
+	}
+}
+
+func TestRunIOCancellationEndsTheGuestCommand(t *testing.T) {
+	// `run` forces --tty=false, and sshd signals a session's process group when the
+	// connection drops only when that session owns a pty. Cancelling `sleep 600`
+	// therefore left it running in the guest for its full ten minutes: the local
+	// limactl died and nothing told the guest. RunIO answers that by recording the
+	// guest-side process group and ending it before returning, which is what this
+	// test holds it to. The guest here is the fake: it starts the command in a
+	// background process that no signal reaches, exactly as the real host side does.
+	//
+	// The second case is the same cancel against a command that traps SIGTERM: the
+	// guest kill has to end it too, or Ctrl-C still leaves an orphan.
+	for _, tc := range []struct {
+		name    string
+		command string
+	}{
+		{"terminates on SIGTERM", `echo $$ >"$FM_GUEST_COMMAND_PID"; exec sleep 600`},
+		{"ignores SIGTERM", `trap '' TERM; echo $$ >"$FM_GUEST_COMMAND_PID"; exec sleep 600`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRunIOCancellation(t, tc.command)
+		})
+	}
+}
+
+func testRunIOCancellation(t *testing.T, guestCommand string) {
+	binary, pidLog := fakeShellLimactl(t, true)
+	commandPidLog := filepath.Join(t.TempDir(), "command.pid")
+	t.Setenv("FM_GUEST_COMMAND_PID", commandPidLog)
+
+	// Real streams are files, not io.Discard: with a writer that is not an *os.File,
+	// exec copies through a pipe, and the orphaned guest side would hold that pipe
+	// open long enough for WaitDelay to decide the cancel was slow.
+	devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devNull.Close()
+
+	g := Guest{Name: "crew-test", Limactl: binary}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		// A command that never writes to its output, like `sleep 600`.
+		done <- g.RunIO(ctx, []string{"sh", "-c", guestCommand}, "", nil, devNull, devNull)
+	}()
+
+	wrapper := waitForPid(t, pidLog)
+	command := waitForPid(t, commandPidLog)
+	t.Cleanup(func() {
+		// A failing assertion must not leave the test host running the sleep.
+		_ = syscall.Kill(-command, syscall.SIGKILL)
+		_ = syscall.Kill(wrapper, syscall.SIGKILL)
+	})
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("RunIO did not return after the context was cancelled")
+	}
+
+	// This is the operator's reproduction: after Ctrl-C the guest command and the
+	// wrapper that started it must both be gone.
+	waitForExit(t, "the guest command", command)
+	waitForExit(t, "the guest-side run wrapper", wrapper)
+}
+
+// waitForPid waits for path to gain its first pid. The guest side writes it as soon
+// as it starts, so a short poll is enough.
+func waitForPid(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if pid := firstPid(path); pid != 0 {
+			return pid
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no pid was written to %s", path)
+	return 0
+}
+
+// firstPid reads the first pid in path, or 0 when there is not one yet.
+func firstPid(path string) int {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	first, _, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
+	pid, err := strconv.Atoi(strings.TrimSpace(first))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+// waitForExit fails unless pid is gone within a short grace period. A signal that
+// was sent but not yet delivered is not an orphan, so this polls rather than
+// sampling once.
+func waitForExit(t *testing.T, what string, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !alive(pid) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%s (pid %d) is still running after the cancel", what, pid)
+}
+
+// alive reports whether pid names a running process.
+func alive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func TestRunIODoesNotNarrateASignalledGuestCommand(t *testing.T) {
+	// The run wrapper reaps the command as a background job, and a shell with a job
+	// table announces how that job died on the shell's own stderr. That announcement
+	// would arrive in the operator's stream as if the command had printed it. stderr
+	// from a run belongs to the command, so the wrapper keeps its own to itself.
+	binary, _ := fakeShellLimactl(t, false)
+	g := Guest{Name: "crew-test", Limactl: binary}
+	var stderr bytes.Buffer
+	err := g.RunIO(context.Background(), []string{"sh", "-c", "kill -SEGV $$"}, "", nil, io.Discard, &stderr)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("RunIO = %v, want the command's signal death", err)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("the wrapper narrated the command's death into its stderr: %q", stderr.String())
 	}
 }
 
