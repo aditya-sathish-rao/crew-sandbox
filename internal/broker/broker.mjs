@@ -8,18 +8,6 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 
-// A rejection nobody handled has always terminated this process by default; make it
-// explicit so the log says why. It matters more here than in most services: every
-// GitHub token this broker minted lives only in its memory, so a death that the log
-// does not explain is a death that strands credentials. Individual routes still
-// contain their own failures - this is the backstop for the ones that do not.
-process.on("unhandledRejection", (reason) => {
-  console.error(
-    `crew-broker: unhandled rejection, exiting: ${reason?.stack ?? reason}`,
-  );
-  process.exit(1);
-});
-
 const env = process.env;
 const port = Number(env.CREW_BROKER_PORT ?? 3129);
 const appId = env.CREW_APP_ID;
@@ -188,6 +176,37 @@ const revoke = async (token) => {
 // token it ever handed out, which is the safe direction to fail in.
 const issued = new Map();
 
+// Revoke every token this broker remembers. Revoke in parallel and settle every
+// promise: sequentially, a fleet's tokens can take longer to revoke than the
+// caller's timeout, which reports failure while still revoking; one slow or failed
+// request must not delay the rest.
+const revokeAllIssued = async () => {
+  const tasks = [...issued.entries()];
+  // Take the snapshot out of the map first: a concurrent mint must not be swept
+  // after this sweep started, and a failed revoke must not be retried here.
+  for (const [task] of tasks) issued.delete(task);
+  const results = await Promise.allSettled(
+    tasks.map(async ([task, held]) => ({
+      task,
+      held,
+      revoked: await revoke(held.token),
+    })),
+  );
+  let revoked = 0;
+  for (const result of results) {
+    if (result.status === "fulfilled") {
+      const { task, held, revoked: ok } = result.value;
+      if (ok) revoked += 1;
+      console.error(`REVOKE-ALL task=${task} repo=${held.repo} revoked=${ok}`);
+    } else {
+      console.error(
+        `REVOKE-ALL failed: ${result.reason?.message ?? result.reason}`,
+      );
+    }
+  }
+  return { tasks: tasks.length, revoked };
+};
+
 const readJson = (request) =>
   new Promise((resolve, reject) => {
     let body = "";
@@ -218,7 +237,17 @@ const reply = (response, status, payload) => {
 };
 
 const handle = async (request, response) => {
-  const route = new URL(request.url, "http://broker");
+  // `GET // HTTP/1.1` passes the HTTP parser but is not a URL Node can resolve
+  // against a base; the throw would otherwise cost a 500 for a request the client
+  // got wrong.
+  let route;
+  try {
+    route = new URL(request.url, "http://broker");
+  } catch {
+    console.error("DENY url=<invalid>");
+    reply(response, 400, { error: "bad url" });
+    return;
+  }
 
   if (request.method === "GET" && route.pathname === "/health") {
     reply(response, 200, { ok: true, issued: issued.size, repos });
@@ -276,7 +305,16 @@ const handle = async (request, response) => {
 
   const revokeRoute = /^\/token\/(.+)$/.exec(route.pathname);
   if (request.method === "DELETE" && revokeRoute) {
-    const task = decodeURIComponent(revokeRoute[1]);
+    // The path segment is decoded by hand, so a malformed escape such as `%E0%A4%A`
+    // throws here. That is the client's mistake, not ours, so answer 400.
+    let task;
+    try {
+      task = decodeURIComponent(revokeRoute[1]);
+    } catch {
+      console.error("DENY task=<invalid>");
+      reply(response, 400, { error: "bad task" });
+      return;
+    }
     if (!validTask(task)) {
       console.error("DENY task=<invalid>");
       reply(response, 400, { error: "task must match [A-Za-z0-9._-]{1,128}" });
@@ -288,11 +326,10 @@ const handle = async (request, response) => {
       return;
     }
     issued.delete(task);
-    // Revoking is a network call, so it can fail. Un-guarded, the rejection escaped
-    // the handler and an unhandled rejection terminates the process - taking every
-    // other in-memory token with it, unreachable and therefore unrevokable. The
-    // token is already out of the map, so all that is left is to report it; the
-    // /revoke-all path below takes the same view.
+    // Revoking is a network call, so it can fail. Guarded here rather than left to
+    // the fatal backstop, because a rejected revoke is a routine GitHub answer and
+    // must not cost the broker: the token is already out of the map, so all that is
+    // left is to report it. The /revoke-all path below takes the same view.
     try {
       const revoked = await revoke(held.token);
       console.error(`REVOKE task=${task} repo=${held.repo} revoked=${revoked}`);
@@ -309,49 +346,73 @@ const handle = async (request, response) => {
   // The kill switch: revoke every token this broker remembers, not just the one
   // task that asked. Tokens are memory-only, so a broker restart already strands
   // them; this makes the same thing deliberate and immediate.
-  //
-  // Revoke in parallel and settle every promise. Sequentially, a fleet's tokens
-  // can take longer to revoke than the caller's timeout, which reports failure
-  // while still revoking; one slow or failed request must not delay the rest.
   if (request.method === "POST" && route.pathname === "/revoke-all") {
-    const tasks = [...issued.entries()];
-    // Take the snapshot out of the map first: a concurrent mint must not be swept
-    // after this response, and a failed revoke must not be retried here.
-    for (const [task] of tasks) issued.delete(task);
-    const results = await Promise.allSettled(
-      tasks.map(async ([task, held]) => ({
-        task,
-        held,
-        revoked: await revoke(held.token),
-      })),
-    );
-    let revoked = 0;
-    for (const result of results) {
-      if (result.status === "fulfilled") {
-        const { task, held, revoked: ok } = result.value;
-        if (ok) revoked += 1;
-        console.error(
-          `REVOKE-ALL task=${task} repo=${held.repo} revoked=${ok}`,
-        );
-      } else {
-        console.error(
-          `REVOKE-ALL failed: ${result.reason?.message ?? result.reason}`,
-        );
-      }
-    }
-    reply(response, 200, { tasks: tasks.length, revoked });
+    reply(response, 200, await revokeAllIssued());
     return;
   }
 
   reply(response, 404, { error: "not found" });
 };
 
-// Every route above guards its own network calls, but the handler itself can still
-// throw: a malformed request URL, a malformed percent-escape in a revoke path, or a
-// write to a socket the client already closed. An async handler's rejection is
-// unhandled, and an unhandled rejection terminates the process - taking every
-// in-memory token with it, unreachable and therefore unrevokable. So the whole
-// handler is wrapped: one bad request must cost one response, never the broker.
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// A rejection nobody handled has always terminated this process by default; make it
+// explicit, and make it cost nothing more than the broker. It matters more here than
+// in most services: every GitHub token this broker minted lives only in its memory,
+// so a death that the log does not explain is a death that strands credentials.
+// Individual routes still contain their own failures - this is the backstop for the
+// ones that do not, so it revokes everything it can still remember before it goes.
+//
+// The cap is deliberate: GitHub being slow or unreachable must not keep a broker
+// that is already dying alive with live tokens in its map.
+const fatalCapMs = 3000;
+let dying = false;
+
+const die = async (reason) => {
+  try {
+    console.error(
+      `crew-broker: unhandled rejection, revoking and exiting: ${reason?.stack ?? reason}`,
+    );
+    let capped = false;
+    const cap = sleep(fatalCapMs).then(() => {
+      capped = true;
+    });
+    await Promise.race([
+      revokeAllIssued().catch((error) => {
+        console.error(
+          `crew-broker: revoke before exit failed: ${error?.stack ?? error}`,
+        );
+      }),
+      cap,
+    ]);
+    if (capped) {
+      console.error(
+        `crew-broker: revoke before exit hit the ${fatalCapMs}ms cap`,
+      );
+    }
+  } catch (error) {
+    console.error(
+      `crew-broker: revoke before exit failed: ${error?.stack ?? error}`,
+    );
+  } finally {
+    process.exit(1);
+  }
+};
+
+process.on("unhandledRejection", (reason) => {
+  // One sweep, one exit. A second rejection while the first is revoking must not
+  // start a second sweep or, worse, leave the process alive.
+  if (dying) return;
+  dying = true;
+  void die(reason).catch(() => process.exit(1));
+});
+
+// Every route above guards its own network calls and its own parsing, so the handler
+// is expected to reject only on the remaining surprise - a write to a socket the
+// client already closed, say. An async handler's rejection is unhandled, and an
+// unhandled rejection terminates the process - taking every in-memory token with it,
+// unreachable and therefore unrevokable. So the whole handler is wrapped anyway: one
+// bad request must cost one response, never the broker.
 const server = http.createServer(async (request, response) => {
   try {
     await handle(request, response);
