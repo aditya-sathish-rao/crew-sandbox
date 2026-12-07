@@ -31,9 +31,11 @@ redteam_log=${CREW_REDTEAM_LOG:-}
 redteam_repos=${CREW_REDTEAM_REPOS:-}
 app_id=${CREW_APP_ID:-}
 other_repo=${CREW_BROKER_OTHER_REPO:-}
-# Not 3129: the gate controls the key the broker runs with, so it must not share a
-# listener with a broker the operator already has running.
-broker_port=${CREW_BROKER_PORT:-3139}
+# Not the operator's own socket: the gate controls the key the broker runs with, so it
+# must not share a listener with a broker the operator already has running. cmdCheck
+# puts this one inside the run's own temp directory, so the socket and its 0700
+# directory go when the run does.
+broker_socket=${CREW_BROKER_SOCKET:-}
 # The model gateway listens on its own port. The gate controls the key, so it must
 # not share the egress proxy's socket or a gateway the operator already has running.
 model_port=${CREW_MODEL_PORT:-3130}
@@ -536,7 +538,11 @@ phase_model() {
 }
 
 phase_broker() {
-  require_host_tools curl lsof jq || return 1
+  require_host_tools curl jq || return 1
+  if [[ -z "$broker_socket" ]]; then
+    echo "broker: no socket path was given; CREW_BROKER_SOCKET is required." >&2
+    return 1
+  fi
   if [[ -z "$app_id" ]]; then
     echo "broker: no GitHub App ID is configured." >&2
     echo "broker: pass --app-id; it is public configuration, not a secret." >&2
@@ -547,20 +553,19 @@ phase_broker() {
     echo "broker: pass --other-repo owner/name, one this App is installed on but the token should not reach." >&2
     return 1
   fi
-  if lsof -nP -iTCP:"$broker_port" -sTCP:LISTEN >/dev/null 2>&1; then
-    echo "broker: port ${broker_port} is already in use; stop that broker and rerun." >&2
+  if [[ -e "$broker_socket" ]]; then
+    echo "broker: ${broker_socket} already exists; stop that broker and rerun." >&2
     return 1
   fi
-  local broker_args=(broker --port "$broker_port" --app-id "$app_id")
+  local broker_args=(broker --socket "$broker_socket" --app-id "$app_id")
   if [[ -n "$repos_allow" ]]; then broker_args+=(--repos-allow "$repos_allow"); fi
   echo "broker: starting the broker with the vault key for the duration of this gate"
   echo "broker: approve the vault prompt if one appears"
   "$self" "${broker_args[@]}" >/dev/null 2>&1 &
   service_pid=$!
-  service_ports+=("$broker_port")
   local _i
   for _i in {1..600}; do
-    if curl -fsS -m 1 "http://127.0.0.1:${broker_port}/health" >/dev/null 2>&1; then
+    if curl -fsS -m 1 --unix-socket "$broker_socket" http://broker/health >/dev/null 2>&1; then
       break
     fi
     if ! kill -0 "$service_pid" 2>/dev/null; then
@@ -568,16 +573,21 @@ phase_broker() {
     fi
     sleep 0.2
   done
-  if ! curl -fsS -m 1 "http://127.0.0.1:${broker_port}/health" >/dev/null 2>&1; then
+  if ! curl -fsS -m 1 --unix-socket "$broker_socket" http://broker/health >/dev/null 2>&1; then
     echo "broker: the broker did not start." >&2
+    stop_service
     return 1
   fi
   local rc=0
   printf '\nphase 6: the token broker\n'
-  CREW_BROKER_PORT="$broker_port" \
+  CREW_BROKER_SOCKET="$broker_socket" \
     CREW_BROKER_OTHER_REPO="$other_repo" \
     CREW_BROKER_RULESET="$self_dir/broker-ruleset.json" \
     bash "$self_dir/broker.sh" || rc=1
+  # Each phase owns the service it started. The socket lives inside the run's temp
+  # directory, so stopping the process is all that is left to clean up, and a phase
+  # that ends without a port in service_ports would otherwise orphan the broker.
+  stop_service
   return "$rc"
 }
 

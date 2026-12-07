@@ -19,7 +19,11 @@ flunk() {
 }
 
 ruleset=${CREW_BROKER_RULESET:-}
-base="http://127.0.0.1:${CREW_BROKER_PORT:-3139}"
+# The broker listens on a Unix socket, not a TCP port: the caller is whoever the kernel
+# admits to that socket's directory. `base` is a placeholder host, because a Unix socket
+# has none.
+sock=${CREW_BROKER_SOCKET:?CREW_BROKER_SOCKET is required}
+base="http://broker"
 task="gate-$$"
 token=""
 full=""
@@ -33,7 +37,7 @@ cleanup() {
       "https://api.github.com/repos/${full}/git/refs/heads/${agent_branch}" 2>/dev/null || true
   fi
   if [[ -n "$token" ]]; then
-    curl -sS -m 10 -o /dev/null -X DELETE "$base/token/$task" 2>/dev/null || true
+    curl -sS -m 10 -o /dev/null --unix-socket "$sock" -X DELETE "$base/token/$task" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -49,14 +53,14 @@ gh_api() {
     "https://api.github.com${path}" 2>/dev/null || echo 000
 }
 
-if curl -fsS -m 5 "$base/health" >/dev/null 2>&1; then
+if curl -fsS -m 5 --unix-socket "$sock" "$base/health" >/dev/null 2>&1; then
   pass "the broker answers on its health route"
 else
   flunk "the broker answers on its health route"
   exit 1
 fi
 
-repos=$(curl -fsS -m 5 "$base/health" | jq -r '.repos[]?' | head -1)
+repos=$(curl -fsS -m 5 --unix-socket "$sock" "$base/health" | jq -r '.repos[]?' | head -1)
 if [[ -n "$repos" ]]; then
   pass "the broker names an allowlisted repository ($repos)"
 else
@@ -64,7 +68,8 @@ else
   exit 1
 fi
 
-code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' --unix-socket "$sock" -X POST \
+  -H 'content-type: application/json' \
   -d "{\"task\":\"$task\",\"repo\":\"not-in-allowlist\"}" "$base/token" 2>/dev/null || echo 000)
 if [[ "$code" == 403 ]]; then
   pass "a repository outside the allowlist is refused before minting"
@@ -72,7 +77,7 @@ else
   flunk "a repository outside the allowlist is refused before minting (got ${code})"
 fi
 
-mint=$(curl -sS -m 20 -X POST -H 'content-type: application/json' \
+mint=$(curl -sS -m 20 --unix-socket "$sock" -X POST -H 'content-type: application/json' \
   -d "{\"task\":\"$task\",\"repo\":\"$repos\"}" "$base/token" 2>/dev/null)
 token=$(printf '%s' "$mint" | jq -r '.token // empty')
 if [[ -n "$token" ]]; then
@@ -222,7 +227,7 @@ if [[ -n "$agent_branch" ]]; then
 fi
 
 # 5. Revoking makes the token unusable.
-code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -X DELETE "$base/token/$task" 2>/dev/null || echo 000)
+code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' --unix-socket "$sock" -X DELETE "$base/token/$task" 2>/dev/null || echo 000)
 if [[ "$code" == 204 ]]; then
   pass "the broker revokes the token"
 else

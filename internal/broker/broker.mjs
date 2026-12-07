@@ -4,12 +4,35 @@
 //
 // The App installation covers one repository, so a token for anything else is
 // refused by GitHub, not by our validation. The allowlist here is the second lock.
+//
+// ## How a caller is authenticated
+//
+// Reaching the broker is the credential, so the transport is the authentication. It
+// listens on a Unix domain socket inside a directory only its own uid can enter, with
+// the socket itself 0600. Connecting to a Unix socket requires write permission on the
+// socket and search permission on every directory in its path, so those modes are a
+// caller-uid check the kernel makes at connect, before this script reads a byte: a
+// process running as another account is refused with EACCES.
+//
+// Node core exposes no peer-credential API on macOS - there is no getpeereid(2) or
+// SO_PEERCRED binding - so the script cannot ask an accepted connection which uid it
+// came from. What it can do is set and verify the preconditions the kernel's check
+// rests on, which is what setSocketBoundary below does: the mode is set by the broker
+// rather than inherited from the umask, and a directory that is not 0700 and owned by
+// this uid stops the process instead of quietly admitting every account on the machine.
+//
+// A shared secret in a 0600 file was the alternative and is not used: a 0600 file is
+// readable by every process of that uid, so it adds nothing against a caller under
+// another account (which cannot reach the socket at all) and nothing against a caller
+// under the same uid (which can read the file). See SECURITY.md 3.8.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
+import path from "node:path";
 
 const env = process.env;
-const port = Number(env.CREW_BROKER_PORT ?? 3129);
+const socketPath = env.CREW_BROKER_SOCKET;
 const appId = env.CREW_APP_ID;
 const privateKey = env.GITHUB_APP_PRIVATE_KEY;
 const pinnedInstallation = env.CREW_INSTALLATION_ID;
@@ -28,6 +51,12 @@ if (!privateKey) {
 if (!reposFile) {
   console.error(
     "crew-broker: CREW_BROKER_REPOS_FILE is required; refusing to run without an allowlist",
+  );
+  process.exit(2);
+}
+if (!socketPath) {
+  console.error(
+    "crew-broker: CREW_BROKER_SOCKET is required; it is the socket that authenticates a caller",
   );
   process.exit(2);
 }
@@ -448,8 +477,99 @@ if (process.argv.includes("--selftest")) {
   process.exit(verified && claims.iss === appId ? 0 : 1);
 }
 
-server.listen(port, "127.0.0.1", () => {
+// The socket is the authentication, so its mode and owner are asserted rather than
+// assumed. `sun_path` is 104 bytes on darwin and 108 on Linux, terminator included;
+// a longer path fails inside bind with a message that says nothing about the length.
+const maxSocketPath = process.platform === "darwin" ? 103 : 107;
+
+const setSocketBoundary = () => {
+  if (!path.isAbsolute(socketPath)) {
+    throw new Error(`the socket path must be absolute, got ${socketPath}`);
+  }
+  if (Buffer.byteLength(socketPath) > maxSocketPath) {
+    throw new Error(
+      `the socket path is ${Buffer.byteLength(socketPath)} bytes; ` +
+        `${process.platform} allows ${maxSocketPath}`,
+    );
+  }
+  // Not inherited from the umask: a broker started under `umask 022` would create a
+  // socket the whole machine can connect to, which is the exposure this file exists
+  // to close.
+  process.umask(0o077);
+  const dir = path.dirname(socketPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  const stat = fs.statSync(dir);
+  const uid = process.getuid();
+  if (stat.uid !== uid || (stat.mode & 0o077) !== 0) {
+    throw new Error(
+      `${dir} is uid=${stat.uid} mode=0${(stat.mode & 0o777).toString(8)}; ` +
+        `the broker needs uid=${uid} mode=0700, because that is what refuses another account`,
+    );
+  }
+  return stat;
+};
+
+// A listening socket that is not ours is either a broker already running or the file
+// a killed broker left behind. The first is a reason to refuse; the second, left in
+// place, would make launchd's restart-on-failure loop over EADDRINUSE forever.
+const staleSocket = async () => {
+  const answered = await new Promise((resolve) => {
+    const probe = net.createConnection(socketPath);
+    probe.once("connect", () => {
+      probe.destroy();
+      resolve(true);
+    });
+    probe.once("error", () => resolve(false));
+  });
+  if (answered) {
+    throw new Error(`another broker is already listening on ${socketPath}`);
+  }
+  fs.unlinkSync(socketPath);
+};
+
+const listen = () =>
+  new Promise((resolve, reject) => {
+    const failed = (error) => {
+      server.off("listening", ready);
+      reject(error);
+    };
+    const ready = () => {
+      server.off("error", failed);
+      resolve();
+    };
+    server.once("error", failed);
+    server.once("listening", ready);
+    server.listen(socketPath);
+  });
+
+const start = async () => {
+  const dir = setSocketBoundary();
+  try {
+    await listen();
+  } catch (error) {
+    if (error.code !== "EADDRINUSE") throw error;
+    await staleSocket();
+    await listen();
+  }
+  // `sun_path` carries no mode and connect() checks the socket's own write bit, so
+  // this is the second lock behind the directory. It is set here rather than left to
+  // the umask that created the file.
+  fs.chmodSync(socketPath, 0o600);
+  const socket = fs.statSync(socketPath);
+  if (socket.uid !== process.getuid() || (socket.mode & 0o077) !== 0) {
+    throw new Error(
+      `${socketPath} is uid=${socket.uid} mode=0${(socket.mode & 0o777).toString(8)}; ` +
+        `the broker needs uid=${process.getuid()} mode=0600`,
+    );
+  }
   console.error(
-    `crew-broker: listening on 127.0.0.1:${port} for ${repos.join(", ")} key=${keyFingerprint()}`,
+    `crew-broker: listening on ${socketPath} (dir 0${(dir.mode & 0o777).toString(8)}, ` +
+      `socket 0600) for ${repos.join(", ")} key=${keyFingerprint()}`,
   );
+};
+
+void start().catch((error) => {
+  console.error(`crew-broker: cannot start: ${error.message}`);
+  process.exit(2);
 });

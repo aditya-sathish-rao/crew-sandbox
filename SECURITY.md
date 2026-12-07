@@ -28,12 +28,15 @@ credentials.
 - **A compromised agent process.** Once injected, the agent runs as the guest's
   `agent` user and will try to read credentials, reach the network, escalate to
   root, or reach the host.
-- **The operator's own mistakes.** A widened allowlist, a reopened broker port, a
-  workspace mounted writable. These are in scope because they are the realistic
-  way the boundary degrades.
+- **The operator's own mistakes.** A widened allowlist, a broker socket directory
+  that has drifted wide open, a workspace mounted writable. These are in scope
+  because they are the realistic way the boundary degrades.
+- **Another account on the host.** A process running as a different macOS account is
+  outside the guest but still on the machine. It is the caller 3.8 exists to refuse.
 
 Out of scope: a compromised host kernel or hypervisor, a malicious Lima release,
-and an attacker who already has the operator's host account.
+and an attacker who already has the operator's host account - which is why 3.8 says
+plainly what a process under that account can still do.
 
 ## 3. Trust boundaries and enforced invariants
 
@@ -77,10 +80,14 @@ ip daddr $gw tcp dport 3128 accept
 ip daddr $gw tcp dport 3130 accept
 ```
 
-The broker's port 3129 is deliberately absent. The broker authenticates no caller,
-so while the port is open any crewmate could mint a GitHub token. It stays closed
-until per-task authentication exists. The guest's firewall configuration is
-root-owned and not writable by `agent`.
+The broker is not reachable from the guest, and since it moved off TCP it is not a
+port at all: it listens on a Unix domain socket under the operator's home (3.8). There
+is no host TCP listener for the firewall to admit or deny, and Lima forwards TCP only,
+so the guest has no route to it even if the ruleset were wrong. The guest's firewall
+configuration is root-owned and not writable by `agent`.
+
+`3129` no longer appears anywhere as a listener. The port the broker used to answer
+on is gone, not filtered.
 
 ### 3.4 The proxy is the only way out, and it names hosts
 
@@ -191,6 +198,83 @@ Lima's default port forwarding publishes every guest listener on the host's
 ports and protocols. Without that, a listener started inside the guest would be
 reachable from the host as if it were a host service.
 
+### 3.8 The broker authenticates its caller, by account
+
+Reaching the broker is the credential: `POST /token` mints an installation token with
+`contents: write` on the allowlisted repositories. It used to answer on
+127.0.0.1:3129, where any process on the host could ask, and the guest's firewall was
+the whole control - which stops the VM and nothing on the host. A published repo and a
+`curl` were enough.
+
+The broker now listens on a Unix domain socket - `<config dir>/crew-sandbox/broker.sock`
+by default, `--socket` otherwise - inside a directory the broker itself sets to 0700,
+with the socket at 0600. Connecting to a Unix socket requires write permission on the
+socket and search permission on every directory in its path, so those two modes are a
+caller-uid check the kernel makes at connect, before the broker reads a byte: a process
+running under any other uid is refused with EACCES.
+
+Node core exposes no peer-credential API on macOS - no `getpeereid(2)` and no
+`SO_PEERCRED` binding - so the script cannot additionally ask an accepted connection
+which uid it came from. What it can do, and does, is refuse to start unless the
+directory it will listen in is owned by its own uid with no group or other bits set, and
+set both modes itself rather than inheriting them from the umask: a broker started under
+`umask 022` would otherwise create a socket every process on the machine could use. The
+kernel's connect-time check is the authentication; the startup check is what stops it
+from being made on a directory that has drifted.
+
+A shared secret in a 0600 file was the alternative and was not taken. A 0600 file is
+readable by every process running as that uid, so it adds nothing against a caller under
+another account - that caller cannot reach the socket at all - and nothing against a
+caller under the same uid, which reads the file as easily as the client does. The secret
+would be a second lock on a door only one key opens.
+
+**What a same-uid caller can still do: everything on this door.** Any process running as
+the account the broker runs under can connect, mint, and read the App key out of the
+vault, which is the larger prize. The boundary here is account-to-account, not
+process-to-process, and it is real only because the fleet runs as a different macOS
+account than the operator's. An agent that ran as the operator would be inside it.
+`root` is outside the model and can always connect.
+
+Everything a reader needs to check it, with the broker running:
+
+```console
+$ crew-sandbox broker --selftest
+selftest: verified=true iss=1 ttl=600s key=SHA256:...
+
+$ sock="$HOME/Library/Application Support/crew-sandbox/broker.sock"
+$ ls -ld "$(dirname "$sock")" "$sock"
+drwx------  ... crew-sandbox
+srw-------  ... broker.sock
+
+$ curl -sS --unix-socket "$sock" http://broker/health
+{"ok":true,"issued":0,"repos":["aditya-sathish-rao/crew-sandbox"]}
+
+$ curl -sS -m 2 http://127.0.0.1:3129/health
+curl: (7) Failed to connect to 127.0.0.1 port 3129: Couldn't connect to server
+```
+
+That last line is the whole fix in one command: curl's wording is its own "nothing
+answerable there" message, and the request it could not place is the one that used to
+mint a token. The refusal that matters is by uid. It needs no second account to
+observe, because the check is the directory's permission bits and removing the search
+bit produces the same EACCES:
+
+```console
+$ chmod 0000 "$(dirname "$sock")"
+$ node -e 'require("net").connect(process.argv[1]).on("error",(e)=>console.log(e.code,e.message))' "$sock"
+EACCES connect EACCES /Users/you/Library/Application Support/crew-sandbox/broker.sock
+$ chmod 0700 "$(dirname "$sock")"
+
+$ sudo -u <agent-account> node -e 'require("net").connect(process.argv[1]).on("error",(e)=>console.log(e.code,e.message))' "$sock"
+EACCES connect EACCES /Users/you/Library/Application Support/crew-sandbox/broker.sock
+```
+
+The `chmod 0000` pair shows the mechanism; the `sudo -u` line is the account half of the
+same assertion and needs a second account and root to become it. The unit tests assert
+what needs neither: the directory comes back 0700 and the socket 0600 even when handed a
+0755 directory, both are owned by the broker's uid, and a dial is refused once the
+directory's search bit is gone.
+
 ## 4. Verification
 
 The gates are phases in `verify/gates/check.sh`, each backed by a script in the same
@@ -201,7 +285,7 @@ binary, so the gates that run are the gates that were built.
 | --- | --- | --- |
 | 3.2 no host mount | `guest` | `/Users` absent; no 9p or virtiofs mount |
 | 3.3 default-deny egress | `guest` | arbitrary host, arbitrary resolver, and the host on any port but 3128 and 3130 all fail |
-| 3.3 broker port closed | `root` | the token broker is not reachable from the guest |
+| 3.3, 3.8 broker unreachable | `root` | the only host ports the guest may reach are the egress proxy and the model gateway; the broker has no TCP listener for it to reach |
 | 3.4 allowlist names hosts | `proxy` | allowlisted host answers; a host off the allowlist is refused over https and http; a spoofed `Host` cannot retarget a plain-HTTP request; a tunnel whose SNI names another host is refused; CONNECT is refused on port 80 |
 | 3.5 no credential in the guest | `model` | no environment value is the model key; the gateway token is not a model key; the gateway refuses a wrong token and a path outside the model route |
 | 3.6 reduced privilege | `guest`, `root` | sudo unavailable; ruleset not readable, not flushable, not writable; `agent` in no privileged group and in no sudoers rule |
@@ -269,8 +353,15 @@ when it refuses.
 
 **The broker port was open to the guest.** The firewall admitted 3129, and the
 broker authenticated no caller. Any crewmate could mint a GitHub token for any
-repository in the allowlist. Fixed by removing 3129 from the output chain; the port
-stays closed until per-task authentication exists.
+repository in the allowlist. Fixed by removing 3129 from the output chain.
+
+**The broker authenticated no caller, on the host either.** The firewall fix only ever
+defended the VM. Any process on the host could still `POST /token` to 127.0.0.1:3129 and
+be handed a `contents: write` token for an allowlisted repository, and a listener on the
+host's loopback is reachable from every account on the machine. Fixed by moving the
+broker to a Unix domain socket whose directory is 0700 and whose socket is 0600, so the
+kernel refuses another account at connect (3.8). Per-task authorization is a separate
+decision and is still not made.
 
 **Gate scripts were staged in an agent-writable directory.** The gate copied its
 scripts to `/tmp` and ran them as root. A crewmate could pre-create the path. It
@@ -340,7 +431,11 @@ on tmpfs and treating a failed copy as a named tampering failure.
   permitted outer SNI; the handshake is now refused rather than admitted.
 - **The workspace mount is a real widening.** A writable mount lets the guest modify
   host files. It is read-only by default for that reason.
-- **No per-task authentication on the broker.** Until it exists, the broker is an
-  operator tool on host loopback and its port stays closed to the guest.
+- **The broker's authentication is account-deep, not per task.** The socket refuses a
+  caller under another account; every process of the broker's own account can still
+  mint, which is what the account boundary is worth. A mint is labelled with a task id
+  but not authorized by one: any caller that can reach the socket may name any task and
+  any allowlisted repository. Per-task authorization, and isolating one task's token
+  from another's in a shared guest, are separate decisions not made here.
 - **The host is trusted.** A compromised host kernel, hypervisor or Lima release is
   outside the model. So is an attacker who already has the operator's account.
