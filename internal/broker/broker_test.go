@@ -173,6 +173,67 @@ func TestFatalErrorRevokesTokensBeforeExit(t *testing.T) {
 	}
 }
 
+// A polite signal is this broker's common death: `crew-sandbox run` sends SIGTERM here
+// when the operator cancels, and launchd sends it on stop or restart. Node's default
+// handling for SIGTERM and SIGINT exits at once, which strands every token in the map
+// for up to an hour, so both must take the same revoke-and-exit path the fatal
+// rejection takes.
+func TestSignalsRevokeTokensBeforeExit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		signal syscall.Signal
+		code   int
+	}{
+		{"SIGTERM", syscall.SIGTERM, 143},
+		{"SIGINT", syscall.SIGINT, 130},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := startFakeBroker(t, fakeGitHubOptions{})
+			// Two tokens, because the sweep has to find everything the broker holds
+			// rather than the one the request happened to name.
+			mint(t, b.socket, "signal-one")
+			mint(t, b.socket, "signal-two")
+
+			if err := b.process.Cmd.Process.Signal(tc.signal); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- b.process.Cmd.Wait() }()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(20 * time.Second):
+				_ = b.process.Cmd.Process.Kill()
+				t.Fatalf("the broker never exited after %s\n%s", tc.name, b.stderr)
+			}
+
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatalf("the broker did not exit nonzero after %s: %v\n%s", tc.name, err, b.stderr)
+			}
+			// The status a shell reports for a process that died from that signal, so a
+			// parent that asked for the stop still sees the stop happened.
+			if got := exitErr.ExitCode(); got != tc.code {
+				t.Errorf("exit status after %s = %d, want %d", tc.name, got, tc.code)
+			}
+
+			logged := readLog(t, b.log)
+			if revokes := strings.Count(logged, "DELETE https://api.github.com/installation/token"); revokes != 2 {
+				t.Fatalf("%s revoked %d of the 2 tokens it held\n%s\n%s", tc.name, revokes, logged, b.stderr)
+			}
+			// Order matters: a revoke that lands after the exit is not a revoke.
+			mintAt := strings.Index(logged, "/access_tokens")
+			revokeAt := strings.Index(logged, "DELETE https://api.github.com/installation/token")
+			if mintAt < 0 || revokeAt < mintAt {
+				t.Fatalf("the revoke did not follow the mint\n%s", logged)
+			}
+			if !strings.Contains(b.stderr.String(), tc.name+" received, revoking and exiting") {
+				t.Fatalf("the exit did not say why\n%s", b.stderr)
+			}
+		})
+	}
+}
+
 // The cap is what stops a dying broker from living forever on a GitHub call that never
 // answers. Without it this test never returns.
 func TestFatalErrorExitsWhenTheRevokeHangs(t *testing.T) {
@@ -204,21 +265,28 @@ func TestFatalErrorExitsWhenTheRevokeHangs(t *testing.T) {
 	}
 }
 
-// fatalBroker is a running broker whose GitHub is testdata/fake-github.mjs: it answers
-// the mint and the revoke, records every request in log, and delivers the unhandled
-// rejection once a token is in the broker's map. That preload is the only way to watch
-// what the broker does on the way out without real credentials.
-type fatalBroker struct {
+// fakeBroker is a running broker whose GitHub is testdata/fake-github.mjs: it answers
+// the mint and the revoke and records every request in log. That preload is the only
+// way to watch what the broker does on the way out without real credentials.
+type fakeBroker struct {
 	process *Process
 	stderr  *syncBuffer
 	log     string
 	socket  string
 }
 
-// startFatalBroker launches the broker with the fake GitHub preloaded. hang == "1"
-// makes the fake revoke never settle, so the test can prove the broker's own cap ends
-// the process.
-func startFatalBroker(t *testing.T, hang string) *fatalBroker {
+// fakeGitHubOptions selects what the fake GitHub does beyond answering requests.
+type fakeGitHubOptions struct {
+	// rejectOnMint delivers an unhandled rejection once a token is in the broker's
+	// map, so the test can prove the fatal path revokes before it exits.
+	rejectOnMint bool
+	// hangRevoke makes the revoke never settle, so the test can prove the broker's own
+	// cap ends the process rather than waiting on GitHub forever.
+	hangRevoke bool
+}
+
+// startFakeBroker launches the broker with the fake GitHub preloaded.
+func startFakeBroker(t *testing.T, opts fakeGitHubOptions) *fakeBroker {
 	t.Helper()
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node is not on PATH")
@@ -230,13 +298,23 @@ func startFatalBroker(t *testing.T, hang string) *fatalBroker {
 	// Set before Command builds the child, which inherits this process's environment.
 	logPath := filepath.Join(t.TempDir(), "github.log")
 	t.Setenv("CREW_TEST_GITHUB_LOG", logPath)
-	if hang != "" {
-		t.Setenv("CREW_TEST_GITHUB_HANG", hang)
+	if opts.rejectOnMint {
+		t.Setenv("CREW_TEST_GITHUB_REJECT_ON_MINT", "1")
+	}
+	if opts.hangRevoke {
+		t.Setenv("CREW_TEST_GITHUB_HANG", "1")
 	}
 
 	socket := freeSocket(t)
 	p, stderr := startBroker(t, socket, "--import="+harness)
-	return &fatalBroker{process: p, stderr: stderr, log: logPath, socket: socket}
+	return &fakeBroker{process: p, stderr: stderr, log: logPath, socket: socket}
+}
+
+// startFatalBroker is startFakeBroker preloaded to deliver an unhandled rejection once
+// a token has been minted. hang makes the fake's revoke never settle.
+func startFatalBroker(t *testing.T, hang string) *fakeBroker {
+	t.Helper()
+	return startFakeBroker(t, fakeGitHubOptions{rejectOnMint: true, hangRevoke: hang != ""})
 }
 
 // startBroker launches the real broker on socket and waits for its health route. The

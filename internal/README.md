@@ -15,5 +15,6 @@ The `.mjs` files are ported from `agentic-dev-env/nix/crew-sandbox/`. They are
 embedded in the Go binary, so a built binary cannot be pointed at a different script by
 editing a file next to it. The Go layer supplies configuration and secrets; the policy
 logic stays in the scripts that were already proven. The unit tests run `node --check`
-on both, and `nix flake check` enforces prettier, so neither can silently stop parsing
-or drift from the formatter.
+on both, and `nix flake check` runs prettier on every `.mjs` in this tree, including the
+broker's test fixture, so none of them can silently stop parsing or drift from the
+formatter.
