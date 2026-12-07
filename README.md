@@ -38,7 +38,10 @@ Concretely, the boundary is four things:
   unless `--writable` is passed. `--writable` is a host-code-execution path, not just a
   convenience: an agent that can write `.git/hooks`, `.git/config` (`core.fsmonitor`,
   `core.hooksPath`), a `Makefile` or an `.envrc` gets code running on your Mac the next time
-  you run `git` or `make` in that directory.
+  you run `git` or `make` in that directory. The workspace must also resolve inside an
+  allowed root: `CREW_WORKSPACE_ROOTS`, a colon-separated list, defaulting to
+  `~/projects`, `~/firstmate/projects` and `~/.treehouse`, with an empty value allowing
+  none and an unset one taking the defaults.
 - **An nftables default-deny.** All input and output is dropped except loopback and the
   egress proxy and model-gateway ports on the host gateway. The broker's port is
   deliberately not opened.
