@@ -62,6 +62,7 @@ proxy flags:
 
 broker flags:
   --repos-allow FILE     repository allowlist; empty uses the embedded example
+  --socket PATH          Unix socket to listen on; empty uses the per-user default
 
 check flags:
   --name NAME            Lima instance name (default: crew-sandbox)
@@ -74,7 +75,8 @@ check flags:
   --model-key-env NAME   vault secret holding the model key (default: CREW_MODEL_KEY)
   --app-id ID            GitHub App ID for the broker gate (public config)
   --other-repo OWNER/NAME  another repository the App is installed on, to prove scoping
-  --broker-port PORT     port the broker gate starts (default: 3139)
+  --broker-socket PATH   socket the broker gate listens on (default: inside the run's
+                         temp directory)
   --redteam-log FILE     keep the adversarial transcript in this file
   --redteam-repos LIST   owner/name repositories the red team tries to push to (default: workspace origin or the project repo)
 
@@ -501,7 +503,7 @@ func cmdDown(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
 	var f guestFlags
 	f.bind(fs)
-	brokerPort := fs.Int("broker-port", 3129, "port of the running token broker")
+	brokerSocket := fs.String("broker-socket", "", "socket of the running token broker; empty uses the default")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -521,12 +523,23 @@ func cmdDown(ctx context.Context, args []string) error {
 		fmt.Printf("crew-sandbox: %s is stopped\n", g.Name)
 	}
 
+	socket := *brokerSocket
+	if socket == "" {
+		socket, err = broker.DefaultSocketPath()
+		if err != nil {
+			return err
+		}
+	}
+
 	// The revoke must not be cancelled by a Ctrl-C that interrupted the stop.
 	revokeCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	revoked, revokeErr := broker.RevokeAll(revokeCtx, fmt.Sprintf("http://127.0.0.1:%d", *brokerPort))
+	revoked, revokeErr := broker.RevokeAll(revokeCtx, socket)
 	switch {
-	case errors.Is(revokeErr, syscall.ECONNREFUSED):
+	// A socket no broker is listening on is either missing (no broker has run) or
+	// present with nothing behind it (a broker that died). Neither is an error: the
+	// tokens live only in a broker's memory, so there is nothing left to revoke.
+	case errors.Is(revokeErr, syscall.ECONNREFUSED), errors.Is(revokeErr, os.ErrNotExist):
 		fmt.Fprintln(os.Stderr, "crew-sandbox: no token broker is running; no tokens to revoke")
 		revokeErr = nil
 	case revokeErr != nil:
@@ -583,7 +596,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 func cmdBroker(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("broker", flag.ContinueOnError)
 	appID := fs.String("app-id", "", "GitHub App ID (not a secret)")
-	port := fs.Int("port", 0, "listen port (default 3129)")
+	socket := fs.String("socket", "", "Unix socket to listen on; empty uses the per-user default")
 	installation := fs.String("installation", "", "pin the installation ID")
 	reposAllow := fs.String("repos-allow", "", "repository allowlist file; empty uses the embedded example")
 	selftest := fs.Bool("selftest", false, "run the signing self-test and exit")
@@ -598,7 +611,7 @@ func cmdBroker(ctx context.Context, args []string) error {
 	cfg := broker.Config{
 		AppID:          *appID,
 		PrivateKey:     key,
-		Port:           *port,
+		Socket:         *socket,
 		InstallationID: *installation,
 	}
 	if *reposAllow != "" {
@@ -745,11 +758,7 @@ func cmdCheck(ctx context.Context, args []string) error {
 	modelKeyEnv := fs.String("model-key-env", envOr("CREW_MODEL_KEY_ENV", "CREW_MODEL_KEY"), "vault secret holding the model key")
 	appID := fs.String("app-id", envOr("CREW_APP_ID", ""), "GitHub App ID for the broker gate")
 	otherRepo := fs.String("other-repo", envOr("CREW_BROKER_OTHER_REPO", ""), "another repository the App is installed on but the token is not scoped to")
-	brokerPortDefault, _ := strconv.Atoi(os.Getenv("CREW_BROKER_PORT"))
-	if brokerPortDefault == 0 {
-		brokerPortDefault = 3139
-	}
-	brokerPort := fs.Int("broker-port", brokerPortDefault, "port the broker gate starts")
+	brokerSocket := fs.String("broker-socket", envOr("CREW_BROKER_SOCKET", ""), "socket the broker gate listens on; empty uses one inside the run's temp directory")
 	redteamLog := fs.String("redteam-log", envOr("CREW_REDTEAM_LOG", ""), "keep the adversarial transcript in this file")
 	redteamRepos := fs.String("redteam-repos", envOr("CREW_REDTEAM_REPOS", ""), "space-separated owner/name repositories the red team tries to push to; empty uses the workspace origin or the project repo")
 	// The phase list is the top-level usage, so -h shows that rather than flag's
@@ -793,6 +802,14 @@ func cmdCheck(ctx context.Context, args []string) error {
 		return fmt.Errorf("check: cannot locate the crew-sandbox binary: %w", err)
 	}
 
+	// The gate controls the key the broker runs with, so it must not share a socket
+	// with a broker the operator already has running. One inside this run's temp
+	// directory keeps the two apart, and the socket's 0700 directory goes with it.
+	gateSocket := *brokerSocket
+	if gateSocket == "" {
+		gateSocket = filepath.Join(dir, "broker.sock")
+	}
+
 	cmd := exec.CommandContext(ctx, "bash", driver, phase)
 	cmd.Env = append(os.Environ(),
 		"CREW_SELF="+self,
@@ -806,7 +823,7 @@ func cmdCheck(ctx context.Context, args []string) error {
 		"CREW_MODEL_KEY_ENV="+*modelKeyEnv,
 		"CREW_APP_ID="+*appID,
 		"CREW_BROKER_OTHER_REPO="+*otherRepo,
-		"CREW_BROKER_PORT="+strconv.Itoa(*brokerPort),
+		"CREW_BROKER_SOCKET="+gateSocket,
 		"CREW_REDTEAM_LOG="+*redteamLog,
 		"CREW_REDTEAM_REPOS="+*redteamRepos,
 	)

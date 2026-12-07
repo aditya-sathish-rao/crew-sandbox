@@ -25,9 +25,10 @@ else
 fi
 
 # 3128 is the egress proxy and 3130 is the model gateway; both are host services
-# the guest is meant to reach. The broker's port is an operator tool: while it
-# authenticates no caller, a reachable broker lets anything in the guest mint
-# itself a GitHub token, so it must stay closed.
+# the guest is meant to reach. The broker is not in this list and is not a port at
+# all: it listens on a Unix socket under the operator's home, which the guest has no
+# path to. The assertion is kept because it is what would catch a later change that
+# reopened a TCP door to the broker.
 ports=$(nft list chain inet crew output | grep -oE 'dport [0-9]+ accept' | awk '{print $2}' | sort -u | tr '\n' ' ')
 if [[ "$ports" == "3128 3130 " ]]; then
   pass "the only reachable host ports are the egress proxy and the model gateway (${ports% })"

@@ -43,15 +43,22 @@ Concretely, the boundary is four things:
   `~/projects`, `~/firstmate/projects` and `~/.treehouse`, with an empty value allowing
   none and an unset one taking the defaults.
 - **An nftables default-deny.** All input and output is dropped except loopback and the
-  egress proxy and model-gateway ports on the host gateway. The broker's port is
-  deliberately not opened.
+  egress proxy and model-gateway ports on the host gateway. The broker is not among
+  them and is not a port at all: it answers on a Unix domain socket under the
+  operator's home, which Lima cannot forward and the guest cannot reach.
 - **A host proxy that names hosts and addresses.** It admits only the hostnames in the egress
   allowlist (`internal/allowlist/egress-allow.example` unless `--egress-allow` supplies one),
   reads the TLS handshake so an allowlisted CDN address cannot reach another site behind it,
   and resolves each name itself, refusing loopback, link-local, private and CGNAT addresses
   before connecting to the address it checked.
-- **A host broker that holds the key.** GitHub tokens are minted per task and never handed to
-  the guest as a long-lived credential.
+- **A host broker that holds the key and authenticates its caller.** GitHub tokens are
+  minted per task and never handed to the guest as a long-lived credential. Reaching the
+  broker is the credential, so the transport is the authentication: the socket lives in a
+  directory the broker sets to 0700, with the socket itself at 0600, which means the
+  kernel refuses a caller running as another macOS account at connect. That boundary is
+  account-to-account - an agent on the operator's own account would be inside it - which
+  is why the fleet runs as a separate account. SECURITY.md 3.8 has the commands that
+  prove it.
 
 ## Layout
 

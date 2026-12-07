@@ -3,9 +3,12 @@
 // supplies its configuration and its secret without either being baked into the
 // script.
 //
-// The broker listens on 127.0.0.1 only. It is an operator tool: the guest reaches
-// it through the host gateway, and the guest's nftables rules deliberately do not
-// open its port.
+// The broker listens on a Unix domain socket, not a TCP port, so the caller is
+// whoever the kernel admits to the socket's directory: the broker sets it to 0700 and
+// the socket to 0600, which refuses every account but its own. The guest has no
+// transport to it at all - Lima forwards TCP and the guest mounts nothing - which is
+// why the nftables omission of the old port is now a second lock rather than the
+// first.
 package broker
 
 import (
@@ -16,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 
 	"github.com/aditya-sathish-rao/crew-sandbox/internal/allowlist"
 )
@@ -36,8 +38,9 @@ type Config struct {
 	// Repos is the allowlist of repositories a token may be minted for. Empty
 	// means the embedded default in internal/allowlist.
 	Repos []byte
-	// Port is the listen port. Zero means 3129.
-	Port int
+	// Socket is the Unix domain socket to listen on. Empty means
+	// DefaultSocketPath.
+	Socket string
 	// InstallationID pins the installation. Empty means the broker discovers it.
 	InstallationID string
 	// Node is the node binary. Empty means "node" from PATH.
@@ -47,6 +50,19 @@ type Config struct {
 // ErrNoPrivateKey is returned when the config carries no key. The broker refuses
 // to start without one, so this is caught before the process is spawned.
 var ErrNoPrivateKey = errors.New("broker: private key is required")
+
+// DefaultSocketPath is where the broker listens when the config names no socket:
+// under the per-user configuration directory macOS and Linux both provide, which is
+// the account-private place for a path that authenticates by account. It is computed
+// here once, so `crew-sandbox broker` and `crew-sandbox down` cannot disagree about
+// where a running broker is listening.
+func DefaultSocketPath() (string, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("broker: no per-user config directory, pass --socket: %w", err)
+	}
+	return filepath.Join(dir, "crew-sandbox", "broker.sock"), nil
+}
 
 // Process is a prepared broker invocation. The caller owns the lifecycle, which
 // keeps signal handling in one place; Cleanup removes the staged files and must
@@ -95,6 +111,15 @@ func Command(ctx context.Context, cfg Config) (*Process, error) {
 		return nil, err
 	}
 
+	socket := cfg.Socket
+	if socket == "" {
+		socket, err = DefaultSocketPath()
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+	}
+
 	node := cfg.Node
 	if node == "" {
 		node = "node"
@@ -104,10 +129,8 @@ func Command(ctx context.Context, cfg Config) (*Process, error) {
 		"CREW_APP_ID="+cfg.AppID,
 		"GITHUB_APP_PRIVATE_KEY="+cfg.PrivateKey,
 		"CREW_BROKER_REPOS_FILE="+reposPath,
+		"CREW_BROKER_SOCKET="+socket,
 	)
-	if cfg.Port != 0 {
-		cmd.Env = append(cmd.Env, "CREW_BROKER_PORT="+strconv.Itoa(cfg.Port))
-	}
 	if cfg.InstallationID != "" {
 		cmd.Env = append(cmd.Env, "CREW_INSTALLATION_ID="+cfg.InstallationID)
 	}
