@@ -125,6 +125,7 @@ func TestRunRefusesToDowngradeAWritableMountToReadOnly(t *testing.T) {
 	// A read-only request against an existing writable mount is not satisfied: the
 	// guest would keep write access the operator asked it not to have.
 	dir := t.TempDir()
+	allowWorkspace(t, dir)
 	fakeLimactl(t, mountJSON(t, dir, true))
 
 	err := run([]string{"run", "--workspace", dir, "--", "true"})
@@ -137,6 +138,7 @@ func TestRunAcceptsTheMountItAlreadyHas(t *testing.T) {
 	// The same workspace on the second and later runs must work, not fail: the
 	// equality check is about what is attached, not about freshness.
 	dir := t.TempDir()
+	allowWorkspace(t, dir)
 	fakeLimactl(t, mountJSON(t, dir, true))
 
 	if err := run([]string{"run", "--workspace", dir, "--writable", "--", "true"}); err != nil {
@@ -174,11 +176,52 @@ func TestRunForegroundAsksPolitelyBeforeKilling(t *testing.T) {
 	}
 }
 
+// allowWorkspace sets the workspace allowlist for the duration of a test. A test
+// that needs a workspace outside the host's default roots names its own here rather
+// than depending on where the test machine keeps its code.
+func allowWorkspace(t *testing.T, dirs ...string) {
+	t.Helper()
+	t.Setenv(workspaceRootsEnv, strings.Join(dirs, string(os.PathListSeparator)))
+}
+
+// unsetWorkspaceRoots removes the allowlist variable, so the test sees the defaults
+// the way an operator who configured nothing does.
+func unsetWorkspaceRoots(t *testing.T) {
+	t.Helper()
+	old, wasSet := os.LookupEnv(workspaceRootsEnv)
+	if err := os.Unsetenv(workspaceRootsEnv); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if wasSet {
+			_ = os.Setenv(workspaceRootsEnv, old)
+			return
+		}
+		_ = os.Unsetenv(workspaceRootsEnv)
+	})
+}
+
+// realPath resolves a directory the way the workspace check does, so an assertion
+// on a refusal message compares against the path the check actually reports.
+func realPath(t *testing.T, dir string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return real
+}
+
 func TestWorkspaceRefusals(t *testing.T) {
 	// A workspace is the one thing the guest can see of the host, so the paths that
 	// must never be one are refused by name rather than left to the operator.
+	//
+	// The allowlist is set to / here, which allows everything the denylist does not
+	// name, so each refusal below is the denylist working on its own rather than the
+	// allowlist standing in front of it.
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv(workspaceRootsEnv, "/")
 	for _, dir := range []string{".ssh", ".aws", "project"} {
 		if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
 			t.Fatal(err)
@@ -207,15 +250,20 @@ func TestWorkspaceRefusals(t *testing.T) {
 			if !strings.Contains(err.Error(), "workspace") {
 				t.Fatalf("unhelpful refusal for %s: %v", c.workspace, err)
 			}
+			if strings.Contains(err.Error(), "allowed workspace roots") {
+				t.Fatalf("the allowlist refused %s, so the denylist went untested: %v", c.workspace, err)
+			}
 		})
 	}
 }
 
 func TestWorkspaceRefusesASymlinkToHome(t *testing.T) {
 	// The textual path is innocent; the resolved one is not. This is why the check
-	// runs after EvalSymlinks.
+	// runs after EvalSymlinks. The home directory is itself an allowed root here, so
+	// the refusal can only come from the denylist.
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	allowWorkspace(t, home)
 	link := filepath.Join(t.TempDir(), "innocent")
 	if err := os.Symlink(home, link); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
@@ -235,6 +283,7 @@ func TestWorkspaceMountUsesTheResolvedPath(t *testing.T) {
 	if err := os.MkdirAll(real, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	allowWorkspace(t, real)
 	link := filepath.Join(home, "work-link")
 	if err := os.Symlink(real, link); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
@@ -243,6 +292,122 @@ func TestWorkspaceMountUsesTheResolvedPath(t *testing.T) {
 
 	if err := run([]string{"run", "--workspace", link, "--", "true"}); err != nil {
 		t.Fatalf("run with a symlinked workspace: %v", err)
+	}
+}
+
+func TestWorkspaceAllowlistRefusesTheOperatorsToolConfig(t *testing.T) {
+	// The leak this replaces: a denylist named ~/.ssh, ~/.aws and the Lima store, so
+	// ~/.config, ~/.kube and ~/Library were all accepted, and ~/.config holds gh's
+	// credentials, the git config and every tool's settings. ~/.config stands for
+	// the shape here because a home has more such directories than a denylist can
+	// enumerate.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	projects := filepath.Join(home, "projects")
+	toolConfig := filepath.Join(home, ".config")
+	for _, dir := range []string{projects, filepath.Join(toolConfig, "gh")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allowWorkspace(t, projects)
+
+	err := run([]string{"run", "--workspace", toolConfig, "--", "true"})
+	if err == nil {
+		t.Fatal("a workspace at ~/.config was accepted")
+	}
+	// The refusal has to name what it was measured against, or an operator whose
+	// project lives elsewhere cannot tell which root to widen.
+	if !strings.Contains(err.Error(), realPath(t, projects)) {
+		t.Fatalf("refusal did not name the allowed root: %v", err)
+	}
+}
+
+func TestWorkspaceAllowlistConfiguredEmptyRefusesEverything(t *testing.T) {
+	// An empty configuration is the deliberate "allow nothing" setting, not the
+	// defaults: a machine that sets the variable to empty means it.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	project := filepath.Join(home, "projects", "work")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(workspaceRootsEnv, "")
+
+	err := run([]string{"run", "--workspace", project, "--", "true"})
+	if err == nil {
+		t.Fatal("an empty allowlist accepted a workspace")
+	}
+	if !strings.Contains(err.Error(), "none are configured") {
+		t.Fatalf("unhelpful refusal for an empty allowlist: %v", err)
+	}
+}
+
+func TestWorkspaceDefaultsAllowTheOperatorsProjectDirectory(t *testing.T) {
+	// A default that refuses the operator's own project directory would be a
+	// security fix nobody can use, so the default roots are exercised the way a real
+	// run reaches them rather than assumed from the list.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	unsetWorkspaceRoots(t)
+	project := filepath.Join(home, "projects", "crew-sandbox")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeLimactl(t, mountJSON(t, project, false))
+
+	if err := run([]string{"run", "--workspace", project, "--", "true"}); err != nil {
+		t.Fatalf("run refused the default project path: %v", err)
+	}
+}
+
+func TestWorkspaceAllowlistRefusesASymlinkThatEscapesTheRoots(t *testing.T) {
+	// The comparison is made after resolution, so a link that sits inside an allowed
+	// root cannot carry the mount outside it.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	projects := filepath.Join(home, "projects")
+	outside := filepath.Join(home, ".config")
+	for _, dir := range []string{projects, outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(projects, "innocent")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	allowWorkspace(t, projects)
+
+	err := run([]string{"run", "--workspace", link, "--", "true"})
+	if err == nil {
+		t.Fatal("a symlink that resolves outside the allowed roots was accepted")
+	}
+	if !strings.Contains(err.Error(), realPath(t, outside)) {
+		t.Fatalf("refusal did not name the resolved workspace: %v", err)
+	}
+}
+
+func TestWorkspaceAllowlistResolvesTheRoots(t *testing.T) {
+	// On macOS the temp directory a test gets, /tmp and /var are all behind
+	// symlinks, so an allowlist compared as written would allow nothing at all. A
+	// root is therefore resolved the same way the workspace is.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	realRoot := filepath.Join(t.TempDir(), "projects")
+	project := filepath.Join(realRoot, "work")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootLink := filepath.Join(home, "projects")
+	if err := os.Symlink(realRoot, rootLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	allowWorkspace(t, rootLink)
+	fakeLimactl(t, mountJSON(t, project, false))
+
+	if err := run([]string{"run", "--workspace", project, "--", "true"}); err != nil {
+		t.Fatalf("run refused a workspace under a symlinked root: %v", err)
 	}
 }
 

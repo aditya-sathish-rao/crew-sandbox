@@ -99,12 +99,20 @@ output is data, so it cannot carry a full-screen program; attach allocates a pty
 and lands in a login shell as the agent account, in the agent's home. Pass a
 command after -- to run it instead of a shell: crew-sandbox attach -- herdr.
 
-A workspace is refused if it is, contains, or is inside the home directory, ~/.ssh,
-~/.aws, Lima's instance store, or /. Symlinks are resolved before that check, so a
-link cannot stand in for one of them. --writable is a host-code-execution path
-rather than a convenience: an agent that can write .git/hooks, .git/config
-(core.fsmonitor, core.hooksPath), a Makefile or an .envrc gets code running on the
-operator's machine the next time git or make runs there.
+A workspace must also be inside an allowed root. The roots are configured with
+CREW_WORKSPACE_ROOTS, a colon-separated list of directories; unset means the
+defaults ~/projects, ~/firstmate/projects and ~/.treehouse, and an empty value
+allows none. Symlinks are resolved before the comparison, for the roots as well as
+for the workspace, so a link cannot stand in for a directory outside them.
+
+A workspace is additionally refused if it is, contains, or is inside the home
+directory, ~/.ssh, ~/.aws, Lima's instance store, or /. That check is independent of
+the roots, so a root configured too widely still cannot expose a credential store.
+
+--writable is a host-code-execution path rather than a convenience: an agent that can
+write .git/hooks, .git/config (core.fsmonitor, core.hooksPath), a Makefile or an
+.envrc gets code running on the operator's machine the next time git or make runs
+there.
 
 The model gateway has no hardcoded vendor: it forwards to whatever --model-upstream
 names and authenticates with the secret --model-key-env names. It speaks the
@@ -279,15 +287,109 @@ func forbiddenWorkspaces() []forbiddenPath {
 	return forbidden
 }
 
-// checkWorkspace refuses a workspace that is, contains, or is inside a forbidden
-// path. The caller has already resolved symlinks.
+// workspaceRootsEnv names the environment variable holding the workspace allowlist.
+//
+// It is an environment variable rather than a flag because the allowlist is a
+// property of the machine, not of one command: run, up, check and the rest all
+// reach checkWorkspace, and a flag would have to be repeated at every call site and
+// could be dropped by one of them.
+const workspaceRootsEnv = "CREW_WORKSPACE_ROOTS"
+
+// defaultWorkspaceRoots is the allowlist when workspaceRootsEnv is not set at all.
+//
+// It names the directories the operator keeps code in rather than the home
+// directory itself: a denylist cannot enumerate what else is in a home
+// (~/.config with its gh credentials, ~/Library, ~/.gnupg, ~/.kube), so the
+// default has to be the code roots. ~/projects is where this repository's own
+// handoff document puts the operator's checkouts, ~/firstmate/projects is where
+// the primary copies live on this host, and ~/.treehouse is the pool an agent lane
+// works in, so a run against a lane worktree keeps working.
+func defaultWorkspaceRoots() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	return []string{
+		filepath.Join(home, "projects"),
+		filepath.Join(home, "firstmate", "projects"),
+		filepath.Join(home, ".treehouse"),
+	}
+}
+
+// workspaceRoots returns the resolved directories a workspace may live under.
+//
+// The variable has three states and they mean different things: unset takes the
+// defaults, set to the empty string refuses every workspace, and set to a list
+// allows exactly that list. Collapsing the first two into one would leave no way to
+// say "none" without also changing every default-based call.
+func workspaceRoots() []string {
+	entries, configured := os.LookupEnv(workspaceRootsEnv)
+	var candidates []string
+	if configured {
+		candidates = strings.Split(entries, string(os.PathListSeparator))
+	} else {
+		candidates = defaultWorkspaceRoots()
+	}
+
+	roots := make([]string, 0, len(candidates))
+	for _, entry := range candidates {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		abs, err := filepath.Abs(entry)
+		if err != nil {
+			continue
+		}
+		// Roots are resolved for the same reason the workspace is: /tmp is a symlink
+		// to /private/tmp on macOS, so an unresolved root would never match the
+		// workspace it is supposed to allow. A root that does not resolve is kept as
+		// written; it can then only match a workspace by coincidence, which fails
+		// closed, and the refusal prints it so a typo in the configuration is visible.
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = real
+		}
+		roots = append(roots, abs)
+	}
+	return roots
+}
+
+// checkWorkspace refuses a workspace that is outside every allowed root, or that is,
+// contains, or is inside a forbidden path. The caller has already resolved symlinks.
+//
+// The allowlist comes first and the denylist second, and both run: the allowlist is
+// what a directory has to earn, and the denylist is the backstop for a root that was
+// configured too widely (CREW_WORKSPACE_ROOTS=/ allows every workspace the denylist
+// does not name). A refusal names the roots it was measured against, so a workspace
+// outside them is a visible configuration question rather than a silent denial.
+func checkWorkspace(resolved string) error {
+	roots := workspaceRoots()
+	allowed := false
+	for _, root := range roots {
+		if within(resolved, root) {
+			allowed = true
+			break
+		}
+	}
+	switch {
+	case !allowed && len(roots) == 0:
+		return fmt.Errorf("workspace %s is outside the allowed workspace roots, of which none are configured; set %s to the directories a guest may see", resolved, workspaceRootsEnv)
+	case !allowed:
+		return fmt.Errorf("workspace %s is outside the allowed workspace roots: %s; set %s to change them", resolved, strings.Join(roots, ", "), workspaceRootsEnv)
+	}
+	return checkWorkspaceAgainstDenylist(resolved)
+}
+
+// checkWorkspaceAgainstDenylist refuses a workspace that is, contains, or is inside
+// a forbidden path. The caller has already resolved symlinks and established that
+// the workspace is inside an allowed root.
 //
 // The directions matter differently. A workspace that *contains* ~/.ssh lets the
 // guest read the operator's keys; one that *is inside* ~/.ssh is the same leak by a
 // shorter path; and one that contains Lima's store lets the guest rewrite the disk it
 // runs from. Being inside the home directory is deliberately fine, because that is
 // where a project normally lives.
-func checkWorkspace(resolved string) error {
+func checkWorkspaceAgainstDenylist(resolved string) error {
 	for _, forbidden := range forbiddenWorkspaces() {
 		target := forbidden.path
 		if real, err := filepath.EvalSymlinks(target); err == nil {

@@ -56,6 +56,16 @@ creation time, so asking for a workspace on an existing VM is refused rather tha
 silently ignored — running the command without the workspace would be a quiet lie
 about what the guest can see.
 
+Which directories may be a workspace is an allowlist, not a denylist: the workspace
+must resolve to a path inside one of `CREW_WORKSPACE_ROOTS`. A home holds more
+credential-bearing directories than a denylist can enumerate — `~/.config` with
+`gh`'s credentials, `~/Library`, `~/.kube`, `~/.gnupg` — so the default is the code
+roots (`~/projects`, `~/firstmate/projects`, `~/.treehouse`), an unset variable takes
+those defaults, and an empty one allows nothing. Symlinks are resolved for the roots
+and for the workspace before the comparison. The denylist for `/`, the home
+directory, `~/.ssh`, `~/.aws` and Lima's store remains as an independent second
+check, so a root configured too widely still cannot expose a credential store.
+
 ### 3.3 Egress is default-deny, with two named doors
 
 The guest's nftables ruleset drops all input and output except loopback and
