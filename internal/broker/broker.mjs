@@ -234,24 +234,16 @@ const lapsed = (held) => {
   return Number.isFinite(expires) && expires <= Date.now();
 };
 
-// task id -> the one token it was given. Memory only: a restart strands every
-// token it ever handed out, which is the safe direction to fail in.
+// task id -> the one token it was given. An entry with minting set is a task whose token
+// is being minted right now: it may carry the token being replaced or none at all, and it
+// refuses every other mint for that task. Memory only: a restart strands every token it
+// ever handed out, which is the safe direction to fail in.
 const issued = new Map();
 
 // Tokens that were given up but whose GitHub revoke did not confirm, keyed by token.
 // Nothing else remembers them - a run has already let go of the token it replaced - so
 // they stay here until /revoke-all sweeps them.
 const superseded = new Map();
-
-// tokenOf names the credential an entry holds. A reservation has no token until the
-// mint it started settles, so DELETE and /revoke-all both go through here: the token a
-// concurrent mint is about to fill in is revoked by whoever took the entry, rather than
-// being handed to a run that is already gone.
-const tokenOf = async (held) => {
-  if (!held.minting) return held.token;
-  const minted = await held.minting.catch(() => undefined);
-  return minted?.token ?? held.token;
-};
 
 // Revoke every token this broker remembers. Revoke in parallel and settle every
 // promise: sequentially, a fleet's tokens can take longer to revoke than the
@@ -265,10 +257,11 @@ const revokeAllIssued = async () => {
   for (const [task] of tasks) issued.delete(task);
   for (const [token] of strays) superseded.delete(token);
   const results = await Promise.allSettled([
-    ...tasks.map(async ([task, held]) => {
-      const token = await tokenOf(held);
-      return { task, held, revoked: token ? await revoke(token) : false };
-    }),
+    ...tasks.map(async ([task, held]) => ({
+      task,
+      held,
+      revoked: held.token ? await revoke(held.token) : false,
+    })),
     ...strays.map(async ([token, repo]) => ({
       task: "superseded",
       held: { repo },
@@ -380,8 +373,10 @@ const handle = async (request, response) => {
       }
       // A replacement has to present the exact token it is superseding. That is what lets
       // the run that minted a token refresh it for its own push, while a second run of the
-      // same task is refused: it was never given that token.
-      if (sameToken(body.supersedes, held.token)) {
+      // same task is refused: it was never given that token. A mint already in flight
+      // refuses everyone, the same run retrying included: two mints would put one live
+      // token in no table at all.
+      if (!held.minting && sameToken(body.supersedes, held.token)) {
         supersededToken = held.token;
       } else if (!held.minting && lapsed(held)) {
         // GitHub has already expired this token, so it guards nothing. Keep it for the
@@ -404,39 +399,60 @@ const handle = async (request, response) => {
       repo,
       token: null,
       expires_at: null,
-      minting: null,
+      minting: false,
     };
+    entry.minting = true;
     if (!held) issued.set(task, entry);
-    entry.minting = mint(repo, name);
+    let minted;
     try {
-      const minted = await entry.minting;
-      entry.token = minted.token;
-      entry.expires_at = minted.expires_at;
-      entry.minting = null;
-      console.error(
-        `MINT task=${task} repo=${repo} expires=${minted.expires_at}`,
-      );
-      if (supersededToken) {
-        try {
-          const revoked = await revoke(supersededToken);
-          console.error(`REPLACE task=${task} repo=${repo} revoked=${revoked}`);
-          if (!revoked) superseded.set(supersededToken, repo);
-        } catch (error) {
-          superseded.set(supersededToken, repo);
-          console.error(
-            `REPLACE task=${task} repo=${repo} failed: ${error.message}`,
-          );
-        }
-      }
-      reply(response, 200, minted);
+      minted = await mint(repo, name);
     } catch (error) {
-      entry.minting = null;
+      entry.minting = false;
       // The reservation must not outlive the attempt. An entry that was being replaced
       // is still in the table with its old token, so its run can still revoke it.
       if (!held && issued.get(task) === entry) issued.delete(task);
       console.error(`FAIL task=${task} repo=${repo} ${error.message}`);
       reply(response, 502, { error: error.message });
+      return;
     }
+    if (issued.get(task) !== entry) {
+      // A revoke took this task while the mint was in flight. Nobody else ever learns
+      // this token, so revoking it here is the only thing that keeps it from staying
+      // live for its hour.
+      try {
+        const revoked = await revoke(minted.token);
+        console.error(`ABANDON task=${task} repo=${repo} revoked=${revoked}`);
+        if (!revoked) superseded.set(minted.token, repo);
+      } catch (error) {
+        superseded.set(minted.token, repo);
+        console.error(
+          `ABANDON task=${task} repo=${repo} failed: ${error.message}`,
+        );
+      }
+      reply(response, 409, {
+        error: `${task} was revoked while a token was minted for it; run it again`,
+      });
+      return;
+    }
+    entry.token = minted.token;
+    entry.expires_at = minted.expires_at;
+    entry.minting = false;
+    console.error(
+      `MINT task=${task} repo=${repo} expires=${minted.expires_at}`,
+    );
+    if (supersededToken) {
+      try {
+        const revoked = await revoke(supersededToken);
+        console.error(`REPLACE task=${task} repo=${repo} revoked=${revoked}`);
+        if (!revoked) superseded.set(supersededToken, repo);
+      } catch (error) {
+        superseded.set(supersededToken, repo);
+        console.error(
+          `REPLACE task=${task} repo=${repo} failed: ${error.message}`,
+        );
+      }
+    }
+    reply(response, 200, minted);
     return;
   }
 
@@ -464,9 +480,9 @@ const handle = async (request, response) => {
     }
     issued.delete(task);
     // Taking the entry out first is what makes a second DELETE a 404 rather than a
-    // second revoke. A mint this task had in flight is waited on, so the token it
-    // produces is revoked instead of being left to a run that is already gone.
-    const token = await tokenOf(held);
+    // second revoke. A mint this task still has in flight is not waited on: it is
+    // cancelled by the entry being gone, and it revokes its own token when it lands.
+    const token = held.token;
     if (!token) {
       reply(response, 204);
       return;

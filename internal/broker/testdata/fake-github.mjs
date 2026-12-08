@@ -37,8 +37,10 @@ const expiresAt =
 
 // CREW_TEST_GITHUB_MINT_DELAY_MS holds the mint open, so a second request for the same
 // task arrives while the first is still waiting on GitHub: the window a reservation
-// exists to close.
+// exists to close. CREW_TEST_GITHUB_MINT_DELAY_FROM is the first mint the delay applies
+// to, so a test can leave the mint it does not want to race instant.
 const mintDelayMs = Number(process.env.CREW_TEST_GITHUB_MINT_DELAY_MS ?? 0);
+const mintDelayFrom = Number(process.env.CREW_TEST_GITHUB_MINT_DELAY_FROM ?? 1);
 
 // CREW_TEST_GITHUB_FAIL_FIRST_MINT refuses the first mint, so a test can watch the
 // broker give up a reservation it never filled.
@@ -119,7 +121,7 @@ globalThis.fetch = async (url, options = {}) => {
       return json({ message: "injected mint failure" }, 500);
     }
     const minted = { token: `ghs_injected_${mints}`, expires_at: expiresAt };
-    if (mintDelayMs > 0) {
+    if (mintDelayMs > 0 && mints >= mintDelayFrom) {
       await new Promise((resolve) => setTimeout(resolve, mintDelayMs));
     }
     return json(minted, 201);

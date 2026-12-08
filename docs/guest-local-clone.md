@@ -33,7 +33,7 @@ operator                               agent
   |   OWNER/NAME -- sh -c "..."          |
   |-------------------------------------->|
   | mint a token for OWNER/NAME          |
-  |   (host loopback, as the operator)   |
+  |   (Unix socket, as the operator)     |
   |-------------------------------------->| token file, 0600, this run only
   |                                       clone OWNER/NAME over https
   |                                       through the egress proxy
