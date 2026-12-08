@@ -10,15 +10,30 @@ so `/revoke-all` sweeps it too. It replaces only when the request presents that 
 token, so a second run of the same task cannot take a live one's credential. A mint for a
 different repository than the one the task already holds is refused.
 
-`broker.mjs` is ported from `agentic-dev-env`, with one deliberate divergence: the
-request handler is wrapped so a request it cannot parse answers 500 instead of
-terminating the process. The Go layer supplies the App ID,
+`broker.mjs` is ported from `agentic-dev-env`, with two deliberate divergences. A
+request it cannot parse answers 400 instead of terminating the process, and any death
+revokes every token it still remembers, capped at three seconds, before exiting: an
+unhandled rejection exits 1, and SIGTERM or SIGINT - the signals `run` sends on cancel
+and launchd sends on stop or restart - exit 128+signal. The Go layer supplies the App ID,
 the private key from a vault provider, and the repository allowlist from
 `internal/allowlist`. The key is passed
 through the child's environment, never argv, so it does not appear in `ps` output.
 
-The broker listens on 127.0.0.1 only. The guest's firewall deliberately does not open its
-port: while the broker authenticates no caller, a crewmate that could reach it could mint
-itself a token.
+Reaching the broker is the credential, so the transport is the authentication. It listens
+on a Unix domain socket, `<config dir>/crew-sandbox/broker.sock` by default and `--socket`
+otherwise, inside a directory the broker sets to 0700 with the socket at 0600. `connect()`
+on a Unix socket needs write permission on the socket and search permission on every
+directory in the path, so the kernel refuses a process running as another account before
+the broker reads a byte. Node core has no peer-credential API on macOS, so the script
+verifies and sets the preconditions of that check instead of making a redundant one, and
+refuses to start when the directory is not owner-only. There is no TCP listener, so the
+guest has no route to the broker at all - the firewall no longer has to be the only thing
+between a crewmate and a token. SECURITY.md 3.8 states what a same-uid caller can still
+do.
 
-`--selftest` proves the key parses and the JWT signs without contacting GitHub.
+The Go layer defaults `Config.Socket` through `DefaultSocketPath`, so `crew-sandbox
+down` and the launchd agent agree on where a running broker is listening without either
+being configured twice.
+
+`--selftest` proves the key parses and the JWT signs without contacting GitHub, and needs
+no socket.

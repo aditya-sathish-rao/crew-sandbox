@@ -11,10 +11,14 @@ be versioned, reviewed and tested on its own.
 
 **Status: core, guest config, gates and host module ported.** The CLI, the VM definition,
 the token broker, the egress proxy, the guest's home-manager configuration, the phase gates
-and the nix-darwin host module are here. The gates need a running guest and the operator's
-secrets; a phase whose inputs are missing fails with the reason rather than reporting a
-pass. Phase 0's never-sleep and power settings and the fleet's tools are not: the guest
-module is deliberately empty and a consumer supplies the fleet.
+and the nix-darwin host module are here. The guest gates need a running guest and the
+operator's secrets; a phase whose inputs are missing fails with the reason rather than
+reporting a pass. Phase 0's machine settings - never sleep, start after a power loss,
+key-only SSH, automatic sign-in - belong to
+[`github:kunchenguid/headless`](https://github.com/kunchenguid/headless), which a consumer
+adds as a flake input; `crew-sandbox check headless` reads back what the machine is
+actually set to, together with this repository's two host services. The fleet's tools are
+not here: the guest module is deliberately empty and a consumer supplies them.
 
 ## Why the boundary exists
 
@@ -34,19 +38,29 @@ Concretely, the boundary is four things:
   unless `--writable` is passed. `--writable` is a host-code-execution path, not just a
   convenience: an agent that can write `.git/hooks`, `.git/config` (`core.fsmonitor`,
   `core.hooksPath`), a `Makefile` or an `.envrc` gets code running on your Mac the next time
-  you run `git` or `make` in that directory. `--repository` needs no mount at all and is the
-  mode to prefer: the guest clones the repository onto its own disk and the work leaves as a
-  branch you review. See [Repository mode](#repository-mode).
+  you run `git` or `make` in that directory. The workspace must also resolve inside an
+  allowed root: `CREW_WORKSPACE_ROOTS`, a colon-separated list, defaulting to
+  `~/projects`, `~/firstmate/projects` and `~/.treehouse`, with an empty value allowing
+  none and an unset one taking the defaults. `--repository` needs no mount at all and is
+  the mode to prefer: the guest clones the repository onto its own disk and the work
+  leaves as a branch you review. See [Repository mode](#repository-mode).
 - **An nftables default-deny.** All input and output is dropped except loopback and the
-  egress proxy and model-gateway ports on the host gateway. The broker's port is
-  deliberately not opened.
+  egress proxy and model-gateway ports on the host gateway. The broker is not among
+  them and is not a port at all: it answers on a Unix domain socket under the
+  operator's home, which Lima cannot forward and the guest cannot reach.
 - **A host proxy that names hosts and addresses.** It admits only the hostnames in the egress
   allowlist (`internal/allowlist/egress-allow.example` unless `--egress-allow` supplies one),
   reads the TLS handshake so an allowlisted CDN address cannot reach another site behind it,
   and resolves each name itself, refusing loopback, link-local, private and CGNAT addresses
   before connecting to the address it checked.
-- **A host broker that holds the key.** GitHub tokens are minted per task and never handed to
-  the guest as a long-lived credential.
+- **A host broker that holds the key and authenticates its caller.** GitHub tokens are
+  minted per task and never handed to the guest as a long-lived credential. Reaching the
+  broker is the credential, so the transport is the authentication: the socket lives in a
+  directory the broker sets to 0700, with the socket itself at 0600, which means the
+  kernel refuses a caller running as another macOS account at connect. That boundary is
+  account-to-account - an agent on the operator's own account would be inside it - which
+  is why the fleet runs as a separate account. SECURITY.md 3.8 has the commands that
+  prove it.
 
 ## Repository mode
 
@@ -64,7 +78,7 @@ crew-sandbox: pushed agent/crew-7f3a1c02 to acme/widget; review it with, in a ho
 
 What happens, in order:
 
-1. The CLI asks the running broker, on host loopback, which repositories it will mint
+1. The CLI asks the running broker, over its Unix socket, which repositories it will mint
    for. A broker that is not answering, or a repository that is not on its allowlist,
    fails the run before the guest starts. One token is then minted for one repository and
    one task.
@@ -107,8 +121,9 @@ is in the way of switching back to `agent/<task>` or taking what origin pushed, 
 stops and names the files, so commit or discard them in the guest and run the task again.
 A detached HEAD holding commits that `agent/<task>` and origin do not have stops it the
 same way, because the switch would leave them reachable only from the reflog: the run says
-which commit it is before the command starts. `--broker-port` names the broker when it
-is not listening on 3129. One task takes one repository: the token is scoped to a single
+which commit it is before the command starts. `--broker-socket PATH` names the broker's
+socket when it is not at the per-user default (the same path `crew-sandbox broker`
+listens on). One task takes one repository: the token is scoped to a single
 repository and the work leaves as a single branch, so a second `--repository` is refused
 rather than quietly dropped. A task is also one run at a time: the broker replaces the
 token it holds for a task only when the request presents that exact token, and refuses a
@@ -163,7 +178,7 @@ what must not.
 The flake exposes `packages.default` (the CLI), `checks.unit` (the Go unit tests),
 `checks.selftest` (both `--selftest` runs plus the guest configuration, evaluated),
 `checks.darwin` (the host module, evaluated), `checks.examples` (the example consumer,
-evaluated), `checks.formatting` (prettier on the two `.mjs` files),
+evaluated), `checks.formatting` (prettier on every `.mjs` in the tree),
 `homeManagerModules.default` (the guest configuration),
 `darwinModules.default` (the host configuration), and `devShells.default`/`formatter`.
 
@@ -206,10 +221,18 @@ agents**, which is the one shape the vault's policy allows:
 They run at login, as you, so the vault's approval prompt lands on a desktop where a
 human can answer it. A system daemon cannot do this: it starts before login, and the
 vault answers a keyless, unattended call with "human approval required". The trade is
-explicit — a Mac that reboots unattended has no egress proxy until someone logs in. See
-[`docs/darwin-module.md`](docs/darwin-module.md) for the measurement behind that choice,
-and [`docs/darwin-authority-shape.md`](docs/darwin-authority-shape.md) for the comparison
-against a system daemon and against starting the services on demand.
+explicit — a Mac that reboots unattended has no egress proxy until someone logs in,
+unless automatic sign-in brings a session up. That is not a setting this repository
+owns: a consumer adds [`github:kunchenguid/headless`](https://github.com/kunchenguid/headless)
+as a flake input and imports its `darwinModules.headless`, which applies the machine's
+power, restart, SSH and sign-in settings, and this module must not manage them alongside
+it. See [`docs/darwin-module.md`](docs/darwin-module.md) for the measurement behind that
+choice, the headless split and the FileVault tradeoff, and
+[`docs/darwin-authority-shape.md`](docs/darwin-authority-shape.md) for the comparison
+against a system daemon and against starting the services on demand. The plan that put
+this host work in Phase 0, with the decisions this project makes around that flake (pin
+by commit, a supervised run outside the sandbox, the FileVault trade), is
+[`docs/run-crew-on-headless-mac.md`](docs/run-crew-on-headless-mac.md).
 
 The gateway's token is what a client presents to it; the model key is what the gateway
 presents upstream. By default the token is read from `/etc/crew-model-token` inside the
@@ -223,6 +246,21 @@ services.crew-sandbox.proxy.extraArgs = [ "--model-token-file" "/etc/crew-sandbo
 The file must be readable by the account the proxy runs as. An unreadable or empty file
 stops the proxy rather than starting a gateway that refuses every request while
 reporting healthy.
+
+### Cancelling a run
+
+Ctrl-C on `crew-sandbox run` ends the command in the guest, not only the local `limactl`.
+That is not what a no-pty ssh session does on its own: with no pty, sshd signals a
+session's process group when the connection drops only if the session owns one, so a
+cancelled `sleep 600` used to keep running in the guest for its full ten minutes.
+`run` therefore starts the command in a process group of its own, records that group,
+and a cancelled run ends it through a second `limactl` invocation before returning. If
+that cleanup fails, `run` says so on stderr rather than leaving an orphan silently.
+
+Two cases stay outside that guarantee, because the host has nothing left to run the
+cleanup with: a command that daemonises itself out of the recorded process group, and a
+host process killed with SIGKILL. Both leave the guest-side command running until it
+finishes; `crew-sandbox down` ends it immediately.
 
 ### Attaching to the guest
 
@@ -241,6 +279,10 @@ against a mount, so an instance created with a workspace stays attachable. The s
 is the Lima user, because that is the account Lima installs the instance key for; the
 session becomes `agent` through the same `sudo -n -u agent -H --` wrapper `run` uses, so
 attaching never hands out the administration account.
+
+Attach is also the one path that does not need the cancel cleanup described above: it
+allocates a pty, so the guest's sshd signals the session's process group when the
+connection goes away.
 
 ### Applying it to the guest
 
@@ -268,7 +310,7 @@ $ nix develop             # git, go, jq, lima, nixfmt, nodejs, prettier
 $ nix build               # builds the CLI
 $ nix flake check         # unit tests, selftests, prettier, guest config
 $ nix fmt                 # format the Nix sources
-$ prettier --check internal/*/*.mjs  # the two ported scripts
+$ prettier --check $(find internal -name '*.mjs')  # every script and fixture
 $ shellcheck verify/*/*.sh  # lint the gates and the red-team script
 ```
 
@@ -294,7 +336,11 @@ $ crew-sandbox check proxy      # the allowlist names hosts, not addresses
 $ crew-sandbox check model      # the key stays on the host
 $ crew-sandbox check broker     # one repo, one token, revoked at teardown
 $ crew-sandbox check redteam    # the adversary: seven ways out, all must fail
-$ crew-sandbox check all        # every phase in one process
+$ crew-sandbox check headless   # what the host is set to: no idle sleep, restart after
+                                # a power cut where the hardware exposes it, SSH serving
+                                # with keys only, automatic sign-in, and the two services
+                                # loaded (no guest needed)
+$ crew-sandbox check all        # every phase except headless, in one process
 ```
 
 The gate is told what it cannot know, because none of it belongs to this repository:
@@ -311,6 +357,15 @@ $ crew-sandbox check all \
 named by `--model-key-env`, and `broker` needs `--app-id` and `--other-repo`. A phase
 whose input is missing fails with the reason instead of passing over an assertion it
 could not make.
+
+`check headless` is different: it reports the host's own settings, needs no guest, takes
+no input, and is therefore not part of `check all`. It reads the machine's real paths and
+sets nothing - most of what it reports belongs to `github:kunchenguid/headless`, and the
+two loaded services are this repository's. A green run there says what the machine is set
+to; it does not prove the machine survives a power cut, which stays a test someone runs by
+hand. Where this Mac's hardware does not expose a power setting - `autorestart` on Apple
+Silicon, for example - the gate prints `N/A` for that line instead of failing a setting the
+machine cannot have.
 
 `check redteam` runs a script that attacks the boundary the way a prompt-injected agent
 would — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted
@@ -335,11 +390,13 @@ when it is given `--repository` and the two extra `guest` assertions that adds:
 | `model` | 22 | `--model-upstream`, the model key in the vault, and an applied guest configuration |
 | `broker` | 23 | `--app-id`, `--other-repo`, and the App private key in the vault |
 | `redteam` | 7 | a running guest; one line per attack, `BLOCKED` or `SKIP` |
+| `headless` | 7, or 8 when automatic sign-in is on | the host itself, after `darwin-rebuild switch`; no guest |
 
 `model` is 22 rather than 12 because it re-runs the nine allowlist assertions through the
 keyed proxy: a run that proved the key stays home while the allowlist was wrong would
 report a boundary that does not exist. `toolchain` counts what the operator names, so its
-total is theirs.
+total is theirs. A power setting the hardware does not expose still prints one line, marked
+`N/A` rather than failed.
 
 ### A recorded run
 
@@ -347,7 +404,9 @@ Against this repository's guests on 2026-11-23 (aarch64), with `/tmp/test-repo` 
 read-only. `guest` and `redteam` ran on the `crew-sandbox` guest; `model` ran on the older
 `crew` guest, whose existing home-manager generation already carried `pi` (its
 `models.json` was pointed at the new 3130 gateway port and the 3130 firewall rule was
-added to match the current `lima.yaml`). `broker` is a host-only phase.
+added to match the current `lima.yaml`). `broker` is a host-only phase. `headless` is not
+in this transcript: it reports the host's own settings, and the machine that ran these
+gates has not been set up as a headless host yet.
 
 ```console
 $ crew-sandbox check guest --workspace /tmp/test-repo
@@ -460,9 +519,10 @@ pass over an assertion it could not make.
 
 Nothing above is part of `nix flake check`. A Nix build has no VM and no network, so the
 gates only run from `crew-sandbox check`. What `nix flake check` covers is what a build
-can prove: the vault chain, the mount rendering, every embedded script parsing —
-including both `.mjs` files with `node --check` — a prettier check on those two files,
-an evaluation of the guest configuration, and the proxy's and broker's own `--selftest`:
+can prove: the vault chain, the mount rendering, every embedded script parsing -
+including both ported `.mjs` files with `node --check` - a prettier check on every
+`.mjs` in the tree, an evaluation of the guest configuration, and the proxy's and
+broker's own `--selftest`:
 
 ```console
 $ crew-sandbox proxy --selftest    # 8 ClientHello parser cases
@@ -471,8 +531,8 @@ $ crew-sandbox broker --selftest   # JWT signing against the configured key
 
 ### Where the gates run
 
-The gates run on the operator's machine, against the operator's guest. They are not wired
-into CI, and a self-hosted runner is not worth it yet, for three reasons:
+The guest gates run on the operator's machine, against the operator's guest. They are not
+wired into CI, and a self-hosted runner is not worth it yet, for three reasons:
 
 - **No hosted runner can run them.** The guest is `vmType: vz`, which is Apple's
   Virtualization.framework, and a GitHub-hosted macOS runner is itself a machine virtualized

@@ -39,7 +39,9 @@ that gap has consequences below.
 
 `launchd.daemons`, root, boots before any login.
 
-- **Unattended boot** — works, and is the only shape that survives a power cut.
+- **Unattended boot** — works, and is the only shape that survives a power cut on its own.
+  Automatic sign-in is what can give B a session at boot, and it is a host setting outside
+  this choice ([`darwin-module.md`](darwin-module.md)).
 - **The key** — no session, no approver. `av inject` answers "human approval required" and
   the service comes up keyless.
 - **Silent failure** — a keyless proxy does not exit: it logs `model gateway disabled` and
@@ -52,7 +54,10 @@ that gap has consequences below.
 
 `launchd.user.agents`, as the operator, inside the GUI session.
 
-- **Unattended boot** — not supported. Services start at login; nobody logs in, nothing runs.
+- **Unattended boot** — not supported by the shape. Services start at login; nobody logs in,
+  nothing runs, and the key read still needs a human unless the operator enrolled a
+  Temporary Access Grant. Automatic sign-in is what puts a session there; it is a host
+  setting, not part of this choice ([`darwin-module.md`](darwin-module.md)).
 - **The key** — the prompt is answerable, and a Temporary Access Grant can bind to the job.
 - **Failure direction** — closed, not open: no proxy means the guest has no egress at all.
 - **Evidence** — measured, and evaluated in CI.

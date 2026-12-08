@@ -4,24 +4,36 @@
 //
 // The App installation covers one repository, so a token for anything else is
 // refused by GitHub, not by our validation. The allowlist here is the second lock.
+//
+// ## How a caller is authenticated
+//
+// Reaching the broker is the credential, so the transport is the authentication. It
+// listens on a Unix domain socket inside a directory only its own uid can enter, with
+// the socket itself 0600. Connecting to a Unix socket requires write permission on the
+// socket and search permission on every directory in its path, so those modes are a
+// caller-uid check the kernel makes at connect, before this script reads a byte: a
+// process running as another account is refused with EACCES.
+//
+// Node core exposes no peer-credential API on macOS - there is no getpeereid(2) or
+// SO_PEERCRED binding - so the script cannot ask an accepted connection which uid it
+// came from. What it can do is set and verify the preconditions the kernel's check
+// rests on, which is what setSocketBoundary below does: the mode is set by the broker
+// rather than inherited from the umask, and a directory that is not 0700 and owned by
+// this uid stops the process instead of quietly admitting every account on the machine.
+//
+// A shared secret in a 0600 file was the alternative and is not used: a 0600 file is
+// readable by every process of that uid, so it adds nothing against a caller under
+// another account (which cannot reach the socket at all) and nothing against a caller
+// under the same uid (which can read the file). See SECURITY.md 3.8.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-
-// A rejection nobody handled has always terminated this process by default; make it
-// explicit so the log says why. It matters more here than in most services: every
-// GitHub token this broker minted lives only in its memory, so a death that the log
-// does not explain is a death that strands credentials. Individual routes still
-// contain their own failures - this is the backstop for the ones that do not.
-process.on("unhandledRejection", (reason) => {
-  console.error(
-    `crew-broker: unhandled rejection, exiting: ${reason?.stack ?? reason}`,
-  );
-  process.exit(1);
-});
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 
 const env = process.env;
-const port = Number(env.CREW_BROKER_PORT ?? 3129);
+const socketPath = env.CREW_BROKER_SOCKET;
 const appId = env.CREW_APP_ID;
 const privateKey = env.GITHUB_APP_PRIVATE_KEY;
 const pinnedInstallation = env.CREW_INSTALLATION_ID;
@@ -43,10 +55,16 @@ if (!reposFile) {
   );
   process.exit(2);
 }
+if (!socketPath) {
+  console.error(
+    "crew-broker: CREW_BROKER_SOCKET is required; it is the socket that authenticates a caller",
+  );
+  process.exit(2);
+}
 
-let repos;
+let configured;
 try {
-  repos = fs
+  configured = fs
     .readFileSync(reposFile, "utf8")
     .split("\n")
     .map((line) => line.split("#")[0].trim())
@@ -55,12 +73,23 @@ try {
   console.error(`crew-broker: cannot read ${reposFile}: ${error.message}`);
   process.exit(2);
 }
-if (repos.length === 0) {
+if (configured.length === 0) {
   console.error(
     `crew-broker: ${reposFile} names no repositories; refusing to run with an empty allowlist`,
   );
   process.exit(2);
 }
+
+// GitHub's access-token request takes repository names, not the owner/name this
+// allowlist is written as: `repositories: ["crew-sandbox"]`. A full name there is a
+// repository no installation has, and the live endpoint answers 422 for it. So one
+// parse of each line is both the entry a caller is checked against and the name GitHub
+// is asked for, which is what keeps the policy the operator reviews and the request
+// the broker sends from naming different repositories. `indexOf` is -1 for an entry
+// written bare, as repos-allow.example does, and slice(0) is then that entry.
+const allowlist = new Map(
+  configured.map((entry) => [entry, entry.slice(entry.indexOf("/") + 1)]),
+);
 
 // The fingerprint GitHub shows beside a generated key, computed from the public
 // half. Printing it lets an operator confirm the vault holds the key they think it
@@ -156,14 +185,14 @@ const installationId = async () => {
   return discovered;
 };
 
-const mint = async (repo) => {
+const mint = async (repo, name) => {
   const id = await installationId();
   const { status, payload } = await api(
     `/app/installations/${id}/access_tokens`,
     {
       method: "POST",
       body: JSON.stringify({
-        repositories: [repo],
+        repositories: [name],
         permissions: { contents: "write", pull_requests: "write" },
       }),
     },
@@ -204,6 +233,44 @@ const issued = new Map();
 // they stay here until /revoke-all sweeps them.
 const superseded = new Map();
 
+// Revoke every token this broker remembers. Revoke in parallel and settle every
+// promise: sequentially, a fleet's tokens can take longer to revoke than the
+// caller's timeout, which reports failure while still revoking; one slow or failed
+// request must not delay the rest.
+const revokeAllIssued = async () => {
+  const tasks = [...issued.entries()];
+  const strays = [...superseded.entries()];
+  // Take the snapshot out of both tables first: a concurrent mint must not be swept
+  // after this sweep started, and a failed revoke must not be retried here.
+  for (const [task] of tasks) issued.delete(task);
+  for (const [token] of strays) superseded.delete(token);
+  const results = await Promise.allSettled([
+    ...tasks.map(async ([task, held]) => ({
+      task,
+      held,
+      revoked: await revoke(held.token),
+    })),
+    ...strays.map(async ([token, repo]) => ({
+      task: "superseded",
+      held: { repo },
+      revoked: await revoke(token),
+    })),
+  ]);
+  let revoked = 0;
+  for (const result of results) {
+    if (result.status === "fulfilled") {
+      const { task, held, revoked: ok } = result.value;
+      if (ok) revoked += 1;
+      console.error(`REVOKE-ALL task=${task} repo=${held.repo} revoked=${ok}`);
+    } else {
+      console.error(
+        `REVOKE-ALL failed: ${result.reason?.message ?? result.reason}`,
+      );
+    }
+  }
+  return { tasks: tasks.length + strays.length, revoked };
+};
+
 const readJson = (request) =>
   new Promise((resolve, reject) => {
     let body = "";
@@ -234,10 +301,24 @@ const reply = (response, status, payload) => {
 };
 
 const handle = async (request, response) => {
-  const route = new URL(request.url, "http://broker");
+  // `GET // HTTP/1.1` passes the HTTP parser but is not a URL Node can resolve
+  // against a base; the throw would otherwise cost a 500 for a request the client
+  // got wrong.
+  let route;
+  try {
+    route = new URL(request.url, "http://broker");
+  } catch {
+    console.error("DENY url=<invalid>");
+    reply(response, 400, { error: "bad url" });
+    return;
+  }
 
   if (request.method === "GET" && route.pathname === "/health") {
-    reply(response, 200, { ok: true, issued: issued.size, repos });
+    reply(response, 200, {
+      ok: true,
+      issued: issued.size,
+      repos: [...allowlist.keys()],
+    });
     return;
   }
 
@@ -261,7 +342,10 @@ const handle = async (request, response) => {
       });
       return;
     }
-    if (!repos.includes(repo)) {
+    // The value is the name GitHub takes, so the entry this request passed and the
+    // name it is about to be minted under come from the same line of the allowlist.
+    const name = allowlist.get(repo);
+    if (name === undefined) {
       console.error(`DENY task=${task} repo=${repo}`);
       reply(response, 403, { error: `${repo} is not in the broker allowlist` });
       return;
@@ -289,7 +373,7 @@ const handle = async (request, response) => {
       // that asks in the meantime still sees a token it cannot present, and a mint that
       // fails leaves the run that owns the token still holding it, so its teardown can
       // revoke it.
-      const minted = await mint(repo);
+      const minted = await mint(repo, name);
       issued.set(task, {
         token: minted.token,
         repo,
@@ -322,7 +406,16 @@ const handle = async (request, response) => {
 
   const revokeRoute = /^\/token\/(.+)$/.exec(route.pathname);
   if (request.method === "DELETE" && revokeRoute) {
-    const task = decodeURIComponent(revokeRoute[1]);
+    // The path segment is decoded by hand, so a malformed escape such as `%E0%A4%A`
+    // throws here. That is the client's mistake, not ours, so answer 400.
+    let task;
+    try {
+      task = decodeURIComponent(revokeRoute[1]);
+    } catch {
+      console.error("DENY task=<invalid>");
+      reply(response, 400, { error: "bad task" });
+      return;
+    }
     if (!validTask(task)) {
       console.error("DENY task=<invalid>");
       reply(response, 400, { error: "task must match [A-Za-z0-9._-]{1,128}" });
@@ -334,11 +427,11 @@ const handle = async (request, response) => {
       return;
     }
     issued.delete(task);
-    // Revoking is a network call, so it can fail. Un-guarded, the rejection escaped
-    // the handler and an unhandled rejection terminates the process - taking every
-    // other in-memory token with it, unreachable and therefore unrevokable. A token
-    // whose revoke did not confirm moves to the superseded table, so /revoke-all below
-    // still knows about it.
+    // Revoking is a network call, so it can fail. Guarded here rather than left to
+    // the fatal backstop, because a rejected revoke is a routine GitHub answer and
+    // must not cost the broker: the token is already out of the map, so all that is
+    // left is to report it. A token whose revoke did not confirm moves to the
+    // superseded table, so /revoke-all below still knows about it.
     try {
       const revoked = await revoke(held.token);
       console.error(`REVOKE task=${task} repo=${held.repo} revoked=${revoked}`);
@@ -357,56 +450,102 @@ const handle = async (request, response) => {
   // The kill switch: revoke every token this broker remembers, not just the one
   // task that asked. Tokens are memory-only, so a broker restart already strands
   // them; this makes the same thing deliberate and immediate.
-  //
-  // Revoke in parallel and settle every promise. Sequentially, a fleet's tokens
-  // can take longer to revoke than the caller's timeout, which reports failure
-  // while still revoking; one slow or failed request must not delay the rest.
   if (request.method === "POST" && route.pathname === "/revoke-all") {
-    const tasks = [...issued.entries()];
-    const strays = [...superseded.entries()];
-    // Take the snapshot out of both tables first: a concurrent mint must not be swept
-    // after this response, and a failed revoke must not be retried here.
-    for (const [task] of tasks) issued.delete(task);
-    for (const [token] of strays) superseded.delete(token);
-    const results = await Promise.allSettled([
-      ...tasks.map(async ([task, held]) => ({
-        task,
-        held,
-        revoked: await revoke(held.token),
-      })),
-      ...strays.map(async ([token, repo]) => ({
-        task: "superseded",
-        held: { repo },
-        revoked: await revoke(token),
-      })),
-    ]);
-    let revoked = 0;
-    for (const result of results) {
-      if (result.status === "fulfilled") {
-        const { task, held, revoked: ok } = result.value;
-        if (ok) revoked += 1;
-        console.error(
-          `REVOKE-ALL task=${task} repo=${held.repo} revoked=${ok}`,
-        );
-      } else {
-        console.error(
-          `REVOKE-ALL failed: ${result.reason?.message ?? result.reason}`,
-        );
-      }
-    }
-    reply(response, 200, { tasks: tasks.length + strays.length, revoked });
+    reply(response, 200, await revokeAllIssued());
     return;
   }
 
   reply(response, 404, { error: "not found" });
 };
 
-// Every route above guards its own network calls, but the handler itself can still
-// throw: a malformed request URL, a malformed percent-escape in a revoke path, or a
-// write to a socket the client already closed. An async handler's rejection is
-// unhandled, and an unhandled rejection terminates the process - taking every
-// in-memory token with it, unreachable and therefore unrevokable. So the whole
-// handler is wrapped: one bad request must cost one response, never the broker.
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// A rejection nobody handled has always terminated this process by default; make it
+// explicit, and make it cost nothing more than the broker. It matters more here than
+// in most services: every GitHub token this broker minted lives only in its memory,
+// so a death that the log does not explain is a death that strands credentials.
+// Individual routes still contain their own failures - this is the backstop for the
+// ones that do not, so it revokes everything it can still remember before it goes.
+//
+// The cap is deliberate: GitHub being slow or unreachable must not keep a broker
+// that is already dying alive with live tokens in its map.
+const fatalCapMs = 3000;
+let dying = false;
+
+// die is the only way out of this process. trigger names what killed it, so a broker
+// that disappears from the log has an explanation, and code is the status the parent
+// sees.
+const die = async (trigger, reason, code) => {
+  try {
+    console.error(
+      `crew-broker: ${trigger}, revoking and exiting` +
+        (reason === undefined ? "" : `: ${reason?.stack ?? reason}`),
+    );
+    let capped = false;
+    const cap = sleep(fatalCapMs).then(() => {
+      capped = true;
+    });
+    await Promise.race([
+      revokeAllIssued().catch((error) => {
+        console.error(
+          `crew-broker: revoke before exit failed: ${error?.stack ?? error}`,
+        );
+      }),
+      cap,
+    ]);
+    if (capped) {
+      console.error(
+        `crew-broker: revoke before exit hit the ${fatalCapMs}ms cap`,
+      );
+    }
+  } catch (error) {
+    console.error(
+      `crew-broker: revoke before exit failed: ${error?.stack ?? error}`,
+    );
+  } finally {
+    process.exit(code);
+  }
+};
+
+const shutdown = (trigger, reason, code) => {
+  // One sweep, one exit. A second failure while the first is revoking must not start
+  // a second sweep or, worse, leave the process alive.
+  if (dying) return;
+  dying = true;
+  void die(trigger, reason, code);
+};
+
+process.on("unhandledRejection", (reason) =>
+  shutdown("unhandled rejection", reason, 1),
+);
+
+// The polite signals are the common deaths, not the exotic one: `crew-sandbox run`
+// sends SIGTERM to this process when the operator cancels, and launchd sends it when
+// the service stops or restarts. Node's default handling for both is to exit
+// immediately, which strands every token in the map for up to an hour, so they take
+// the same sweep the fatal path takes.
+//
+// The status is 128+signal, what a shell reports for a process that died from that
+// signal, and never zero: a parent that asked the broker to stop still has to see
+// that the stop happened. `once` rather than `on` is deliberate - a second signal
+// falls through to Node's default and ends the process at once, which is what an
+// operator pressing Ctrl-C twice is asking for.
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.once(signal, () =>
+    shutdown(
+      `${signal} received`,
+      undefined,
+      128 + os.constants.signals[signal],
+    ),
+  );
+}
+
+// Every route above guards its own network calls and its own parsing, so the handler
+// is expected to reject only on the remaining surprise - a write to a socket the
+// client already closed, say. An async handler's rejection is unhandled, and an
+// unhandled rejection terminates the process - taking every in-memory token with it,
+// unreachable and therefore unrevokable. So the whole handler is wrapped anyway: one
+// bad request must cost one response, never the broker.
 const server = http.createServer(async (request, response) => {
   try {
     await handle(request, response);
@@ -442,8 +581,99 @@ if (process.argv.includes("--selftest")) {
   process.exit(verified && claims.iss === appId ? 0 : 1);
 }
 
-server.listen(port, "127.0.0.1", () => {
+// The socket is the authentication, so its mode and owner are asserted rather than
+// assumed. `sun_path` is 104 bytes on darwin and 108 on Linux, terminator included;
+// a longer path fails inside bind with a message that says nothing about the length.
+const maxSocketPath = process.platform === "darwin" ? 103 : 107;
+
+const setSocketBoundary = () => {
+  if (!path.isAbsolute(socketPath)) {
+    throw new Error(`the socket path must be absolute, got ${socketPath}`);
+  }
+  if (Buffer.byteLength(socketPath) > maxSocketPath) {
+    throw new Error(
+      `the socket path is ${Buffer.byteLength(socketPath)} bytes; ` +
+        `${process.platform} allows ${maxSocketPath}`,
+    );
+  }
+  // Not inherited from the umask: a broker started under `umask 022` would create a
+  // socket the whole machine can connect to, which is the exposure this file exists
+  // to close.
+  process.umask(0o077);
+  const dir = path.dirname(socketPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  const stat = fs.statSync(dir);
+  const uid = process.getuid();
+  if (stat.uid !== uid || (stat.mode & 0o077) !== 0) {
+    throw new Error(
+      `${dir} is uid=${stat.uid} mode=0${(stat.mode & 0o777).toString(8)}; ` +
+        `the broker needs uid=${uid} mode=0700, because that is what refuses another account`,
+    );
+  }
+  return stat;
+};
+
+// A listening socket that is not ours is either a broker already running or the file
+// a killed broker left behind. The first is a reason to refuse; the second, left in
+// place, would make launchd's restart-on-failure loop over EADDRINUSE forever.
+const staleSocket = async () => {
+  const answered = await new Promise((resolve) => {
+    const probe = net.createConnection(socketPath);
+    probe.once("connect", () => {
+      probe.destroy();
+      resolve(true);
+    });
+    probe.once("error", () => resolve(false));
+  });
+  if (answered) {
+    throw new Error(`another broker is already listening on ${socketPath}`);
+  }
+  fs.unlinkSync(socketPath);
+};
+
+const listen = () =>
+  new Promise((resolve, reject) => {
+    const failed = (error) => {
+      server.off("listening", ready);
+      reject(error);
+    };
+    const ready = () => {
+      server.off("error", failed);
+      resolve();
+    };
+    server.once("error", failed);
+    server.once("listening", ready);
+    server.listen(socketPath);
+  });
+
+const start = async () => {
+  const dir = setSocketBoundary();
+  try {
+    await listen();
+  } catch (error) {
+    if (error.code !== "EADDRINUSE") throw error;
+    await staleSocket();
+    await listen();
+  }
+  // `sun_path` carries no mode and connect() checks the socket's own write bit, so
+  // this is the second lock behind the directory. It is set here rather than left to
+  // the umask that created the file.
+  fs.chmodSync(socketPath, 0o600);
+  const socket = fs.statSync(socketPath);
+  if (socket.uid !== process.getuid() || (socket.mode & 0o077) !== 0) {
+    throw new Error(
+      `${socketPath} is uid=${socket.uid} mode=0${(socket.mode & 0o777).toString(8)}; ` +
+        `the broker needs uid=${process.getuid()} mode=0600`,
+    );
+  }
   console.error(
-    `crew-broker: listening on 127.0.0.1:${port} for ${repos.join(", ")} key=${keyFingerprint()}`,
+    `crew-broker: listening on ${socketPath} (dir 0${(dir.mode & 0o777).toString(8)}, ` +
+      `socket 0600) for ${[...allowlist.keys()].join(", ")} key=${keyFingerprint()}`,
   );
+};
+
+void start().catch((error) => {
+  console.error(`crew-broker: cannot start: ${error.message}`);
+  process.exit(2);
 });

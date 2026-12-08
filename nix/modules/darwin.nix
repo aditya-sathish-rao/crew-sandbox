@@ -22,8 +22,24 @@
 # job. A `LaunchDaemon` would run as root before login and simply fail.
 #
 # The cost is stated rather than hidden: the services start at login, so a Mac
-# that reboots unattended has no egress proxy until someone logs in. That is
-# cheaper than a daemon holding a key nobody approved.
+# that reboots unattended has no egress proxy until someone logs in, unless
+# automatic sign-in brings a session up. That is cheaper than a daemon holding a
+# key nobody approved.
+#
+# ## The machine's own settings are another flake's business
+#
+# Making the host survive an unattended reboot - never sleep, start after a power
+# loss, key-only SSH, automatic sign-in - belongs to `github:kunchenguid/headless`:
+# its skill for the one-off admin and key steps, and its `darwinModules.headless`
+# for steady state. This module writes none of those settings, and deliberately
+# does not offer an option that would let a consumer set them through it. Two
+# owners for one setting means whichever `darwin-rebuild` ran last wins, so exactly
+# one flake names each value; `checks.darwin` asserts this one sets no `power.*`
+# option and no `system.defaults.loginwindow.autoLoginUser`.
+#
+# `crew-sandbox check headless` reads the machine back and reports those settings
+# alongside the two services, so a host that was configured differently is visible
+# instead of assumed. `docs/darwin-module.md` has the consumer's side.
 #
 # `system.primaryUser` must be set in the consuming configuration: nix-darwin
 # requires it for `launchd.user.agents`, and it is the user the agents run as.
@@ -59,8 +75,8 @@ let
   brokerArgs = [
     "--app-id"
     cfg.broker.appID
-    "--port"
-    (toString cfg.broker.port)
+    "--socket"
+    cfg.broker.socketPath
   ]
   ++ lib.optionals (cfg.broker.reposAllow != null) [
     "--repos-allow"
@@ -234,12 +250,17 @@ in
         '';
       };
 
-      port = lib.mkOption {
-        type = lib.types.port;
-        default = 3129;
+      socketPath = lib.mkOption {
+        type = lib.types.str;
+        default = "${config.system.primaryUserHome}/Library/Application Support/crew-sandbox/broker.sock";
+        defaultText = lib.literalExpression ''"''${system.primaryUserHome}/Library/Application Support/crew-sandbox/broker.sock"'';
         description = ''
-          The broker's listen port. The guest's firewall deliberately does not
-          open it, so a crewmate cannot mint itself a token.
+          The Unix domain socket the broker listens on. It is the broker's
+          authentication: the broker makes the directory 0700 and the socket 0600,
+          so the kernel refuses a caller running as any other account at connect.
+          The default sits under the primary user's home because the boundary is
+          account-to-account. Keep it short: `sun_path` is 104 bytes on darwin,
+          and the broker refuses a longer path rather than failing inside `bind`.
         '';
       };
 
@@ -279,6 +300,10 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    # No `power.*` and no `system.defaults.loginwindow.autoLoginUser`:
+    # `github:kunchenguid/headless` owns those, and a second definition here would
+    # silently win or silently lose depending on which rebuild ran last.
+
     # launchd creates the log file but not the directory above it, and a job whose
     # StandardOutPath parent is missing fails to spawn with no useful error. The
     # directory is declared here rather than left to the operator.

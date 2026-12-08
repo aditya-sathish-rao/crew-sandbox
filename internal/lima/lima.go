@@ -12,7 +12,9 @@ package lima
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -383,6 +385,120 @@ func (g Guest) RunInput(argv []string, workdir, input string) (string, error) {
 	return g.runWith(g.shellArgs(asAgent(argv), workdir), input)
 }
 
+// runToken names one run. It has to be unguessable enough that another process in
+// the guest cannot claim a run's pidfile before the run writes it, and unique enough
+// that one run can never end another's processes.
+func runToken() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// guestPIDFile is where a run tells the host which guest-side process group to end
+// if it is cancelled. The guest's /tmp is per-boot and cleaned by its own tmpfiles
+// policy, and the token makes the name unique to the run.
+func guestPIDFile(token string) string {
+	return "/tmp/crew-sandbox-run-" + token + ".pid"
+}
+
+// runWrapper is the supervisor RunIO puts in front of the caller's argv in the
+// guest. It starts the command in a process group of its own (set -m) and records
+// that group in $1.
+//
+// The record is what makes cancellation reach the guest at all. `limactl shell
+// --tty=false` allocates no pty, and sshd signals a session's process group when the
+// connection drops only when that session owns one. A command that never writes to
+// its now-closed stdout - `sleep 600` is the example - therefore survived Ctrl-C and
+// kept running in the guest until it finished on its own.
+//
+// `set -m` does a second job here: job control is what keeps the command's stdin
+// attached. POSIX assigns /dev/null as the stdin of an asynchronous list when job
+// control is off, so without that line `run -- cat` would read EOF instead of what the
+// operator types. It looks removable - the process group is the visible reason - so
+// TestRunIODeliversStdinToTheGuestCommand holds it in place.
+//
+// The script has to work with stdout already gone, so it writes nothing but the
+// pidfile. It reports the command's own status, so `run` keeps returning it, and it
+// removes the record when the command finishes so a later run cannot inherit it.
+//
+// stderr is moved aside for the command and muted for the wrapper, because a shell
+// with a job table announces how a background job died - "Segmentation fault: 11" -
+// on the shell's own stderr. stderr in `run` belongs to the command, so the wrapper
+// keeps its reports (or, mostly, the absence of them) to itself.
+const runWrapper = `pidfile=$1
+shift
+exec 3>&2
+set -m
+"$@" 2>&3 3>&- &
+group=$!
+exec 2>/dev/null
+printf '%s\n' "$group" >"$pidfile" || {
+	kill -s TERM -- "-$group"
+	wait "$group"
+	echo "crew-sandbox: cannot record the run's process group in $pidfile" >&3
+	exit 1
+}
+wait "$group"
+status=$?
+rm -f "$pidfile"
+exit "$status"`
+
+// endRunScript ends the process group a cancelled run recorded and removes the
+// record. The plain pid is signalled as well as the group: the wrapper starts the
+// command as a group leader, so the group is normally all there is, and the extra
+// signal costs nothing when it is not.
+//
+// SIGTERM first and SIGKILL only for what is left, for the same reason RunIO's own
+// cancellation waits: a guest command gets a chance to clean up, but a command that
+// traps SIGTERM cannot outlive the run.
+const endRunScript = `pidfile=$1
+[ -f "$pidfile" ] || exit 0
+group=$(cat "$pidfile" 2>/dev/null) || exit 0
+rm -f "$pidfile"
+case "$group" in ''|*[!0-9]*) exit 0 ;; esac
+kill -s TERM -- "-$group" 2>/dev/null
+kill -s TERM "$group" 2>/dev/null
+tries=0
+while [ "$tries" -lt 20 ] && kill -0 -- "-$group" 2>/dev/null; do
+	sleep 0.1
+	tries=$((tries + 1))
+done
+kill -s KILL -- "-$group" 2>/dev/null
+kill -s KILL "$group" 2>/dev/null
+exit 0`
+
+// endRunTimeout bounds the second limactl invocation a cancelled run makes. It is
+// a cleanup, so it must not turn a Ctrl-C into a hang.
+const endRunTimeout = 15 * time.Second
+
+// endRun ends the guest-side process group a cancelled RunIO recorded.
+//
+// The local SIGTERM RunIO sends is not enough on its own: the guest command is not
+// a child of the local limactl, and with no pty the guest's sshd does not signal it
+// either (see runWrapper). So the process group is ended through a second limactl
+// invocation, which is the only channel the host has into the guest.
+//
+// The error is for the operator, not for the exit status: the run's own status is
+// what the caller reports.
+func (g Guest) endRun(pidfile string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), endRunTimeout)
+	defer cancel()
+	argv := []string{"bash", "-c", endRunScript, "crew-sandbox-run-end", pidfile}
+	cmd := exec.CommandContext(ctx, g.binary(), g.shellArgs(asAgent(argv), "")...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			return fmt.Errorf("limactl shell: %w", err)
+		}
+		return fmt.Errorf("limactl shell: %s: %w", msg, err)
+	}
+	return nil
+}
+
 // RunIO runs argv in the guest as the unprivileged `agent` account, with the
 // caller's streams wired straight through. Output is forwarded as it is produced
 // rather than buffered until the command exits, stdin reaches the guest command, and
@@ -391,12 +507,20 @@ func (g Guest) RunInput(argv []string, workdir, input string) (string, error) {
 // The context cancels the guest command. Cancellation sends SIGTERM and only kills
 // after a grace period: CommandContext's default is an immediate SIGKILL, which
 // would deny a guest process the same chance to clean up that Ctrl-C in a terminal
-// gives it.
+// gives it. It then ends the guest-side process group as well, because the local
+// signal reaches limactl and nothing beyond it (see runWrapper).
 func (g Guest) RunIO(ctx context.Context, argv []string, workdir string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(argv) == 0 {
 		return errors.New("no command given")
 	}
-	cmd := exec.CommandContext(ctx, g.binary(), g.shellArgs(asAgent(argv), workdir)...)
+	token, err := runToken()
+	if err != nil {
+		return fmt.Errorf("run: %w", err)
+	}
+	pidfile := guestPIDFile(token)
+	guest := append([]string{"bash", "-c", runWrapper, "crew-sandbox-run", pidfile}, argv...)
+
+	cmd := exec.CommandContext(ctx, g.binary(), g.shellArgs(asAgent(guest), workdir)...)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -410,6 +534,13 @@ func (g Guest) RunIO(ctx context.Context, argv []string, workdir string, stdin i
 	}
 	cmd.WaitDelay = 10 * time.Second
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			if kerr := g.endRun(pidfile); kerr != nil && stderr != nil {
+				// Saying so is the point: an unreported failure here is the orphan this
+				// path exists to prevent.
+				fmt.Fprintf(stderr, "crew-sandbox: the cancelled command may still be running in the guest: %v\n", kerr)
+			}
+		}
 		// No captured stderr: it went to the caller's stream. Wrap rather than
 		// format so errors.As can still recover the guest command's exit status.
 		return fmt.Errorf("limactl shell: %w", err)

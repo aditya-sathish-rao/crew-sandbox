@@ -1,18 +1,27 @@
 package broker
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -33,58 +42,43 @@ func TestScriptParses(t *testing.T) {
 	}
 }
 
-// A request the handler cannot parse must cost one response, not the process.
-// Every token the broker minted lives only in its memory, so a crash strands
-// credentials that can no longer be revoked. A malformed percent-escape in the
-// revoke path is the cheapest way to make the handler throw.
-func TestBadRequestDoesNotKillTheBroker(t *testing.T) {
+// A request the broker cannot parse must cost one response, not the process, and
+// the response must blame the request rather than report a server fault. Every token
+// the broker minted lives only in its memory, so a crash strands credentials that
+// can no longer be revoked.
+func TestMalformedRequestsAre400AndTheBrokerKeepsServing(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node is not on PATH")
 	}
 
-	port := freePort(t)
-	p, err := Command(context.Background(), Config{
-		AppID:      "12345",
-		PrivateKey: testPrivateKey(t),
-		Repos:      []byte("aditya-sathish-rao/crew-sandbox\n"),
-		Port:       port,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.Cleanup()
+	socket := freeSocket(t)
+	_, stderr := startBroker(t, socket)
 
-	var stderr syncBuffer
-	p.Cmd.Stderr = &stderr
-	if err := p.Cmd.Start(); err != nil {
-		t.Fatal(err)
+	// `GET // HTTP/1.1` is scheme-relative, so Node cannot resolve it against a base
+	// and `new URL` throws before any route is matched.
+	raw := "GET // HTTP/1.1\r\nHost: broker\r\nConnection: close\r\n\r\n"
+	if status := rawStatus(t, socket, raw); status != http.StatusBadRequest {
+		t.Fatalf("GET // = %d, want 400\n%s", status, stderr.String())
 	}
-	defer func() {
-		_ = p.Cmd.Process.Kill()
-		_ = p.Cmd.Wait()
-	}()
-
-	base := fmt.Sprintf("http://127.0.0.1:%d", port)
-	waitForHealth(t, base+"/health")
 
 	// %C0%AF is a well-formed escape sequence that decodes to an overlong UTF-8
-	// encoding, which decodeURIComponent rejects. Go's URL parser accepts it, so
-	// the request reaches the handler and throws there.
-	request, err := http.NewRequest(http.MethodDelete, base+"/token/%C0%AF", nil)
+	// encoding, which decodeURIComponent rejects. Go's URL parser accepts it, so the
+	// request reaches the handler and throws there.
+	request, err := http.NewRequest(http.MethodDelete, brokerURL()+"/token/%C0%AF", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := testHTTPClient.Do(request)
+	response, err := clientOn(socket).Do(request)
 	if err != nil {
 		t.Fatalf("DELETE malformed revoke path: %v\n%s", err, stderr.String())
 	}
 	_ = response.Body.Close()
-	if response.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("malformed revoke path = %d, want 500\n%s", response.StatusCode, stderr.String())
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed revoke path = %d, want 400\n%s", response.StatusCode, stderr.String())
 	}
 
 	// The process must still be serving: a dead broker refuses the connection.
-	response, err = testHTTPClient.Get(base + "/health")
+	response, err = clientOn(socket).Get(brokerURL() + "/health")
 	if err != nil {
 		t.Fatalf("the broker died on a bad request: %v\n%s", err, stderr.String())
 	}
@@ -92,6 +86,383 @@ func TestBadRequestDoesNotKillTheBroker(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("health after a bad request = %d, want 200", response.StatusCode)
 	}
+}
+
+// The socket is the authentication, so the modes are part of the contract rather
+// than a detail of the environment. Two things have to hold for a caller to be
+// authenticated at all: the directory and the socket carry no group or other bits,
+// and they belong to this uid. A directory that arrived 0755 - copied, restored, or
+// made by an older version - is the failure this test exists for, because it would
+// silently admit every account on the machine.
+func TestSocketIsOwnerOnlyAndTheKernelRefusesAnUntraversableDirectory(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not on PATH")
+	}
+
+	dir := filepath.Join(shortTempDir(t), "crew-sandbox")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Set it explicitly: MkdirAll's mode is filtered by the umask, and the point is a
+	// directory that is genuinely wide open before the broker starts.
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "broker.sock")
+
+	// startBroker waits for the health route, so both modes have been set by the time
+	// this returns.
+	startBroker(t, socket)
+
+	for _, path := range []string{dir, socket} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm&0o077 != 0 {
+			t.Fatalf("%s is mode %04o, want 0700 or 0600 (no group or other bits)", path, perm)
+		}
+		owner, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			t.Fatalf("%s carries no uid this test can read", path)
+		}
+		if int(owner.Uid) != os.Getuid() {
+			t.Fatalf("%s is owned by uid %d, and the broker runs as %d", path, owner.Uid, os.Getuid())
+		}
+	}
+	if info, err := os.Stat(socket); err != nil {
+		t.Fatal(err)
+	} else if info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("%s is not a socket", socket)
+	}
+
+	// The gate itself, proven rather than asserted: connect() requires search
+	// permission on every directory in the path, so with that bit gone the kernel
+	// refuses the connection before the broker reads a byte. That is the same check
+	// that refuses a caller under another account.
+	if err := os.Chmod(dir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := net.Dial("unix", socket); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("dial with an untraversable directory = %v, want EACCES", err)
+	}
+}
+
+// The access-token endpoint takes bare repository names. A full "owner/name" there
+// names a repository the installation does not have, and the live endpoint answers
+// 422 for it: the broker asked for the allowlist entry verbatim and the emulated
+// GitHub accepted it, so no test ever saw the mismatch. What the API reads is the
+// request body, so the body is what this asserts, and the fake now answers it the way
+// GitHub does - which is what makes the old body fail here rather than in production.
+func TestMintSendsTheBareRepositoryNameGitHubTakes(t *testing.T) {
+	b := startFakeBroker(t, fakeGitHubOptions{})
+	mint(t, b.socket, "mint-shape")
+
+	var body struct {
+		Repositories []string `json:"repositories"`
+	}
+	if err := json.Unmarshal([]byte(mintBody(t, b.log)), &body); err != nil {
+		t.Fatalf("the mint body is not json: %v", err)
+	}
+	// The allowlist the test configures is aditya-sathish-rao/crew-sandbox. The name
+	// after the slash is the requirement, so it is written out here rather than derived
+	// by the code under test.
+	if want := []string{"crew-sandbox"}; !slices.Equal(body.Repositories, want) {
+		t.Fatalf("the mint asked for %q, want %q\n%s", body.Repositories, want, b.stderr)
+	}
+}
+
+// A fatal rejection must not take the tokens with it. They live only in the broker's
+// memory, so a death that does not revoke leaves credentials nobody can invalidate.
+func TestFatalErrorRevokesTokensBeforeExit(t *testing.T) {
+	b := startFatalBroker(t, "")
+	mint(t, b.socket, "fatal-revoke")
+
+	var exitErr *exec.ExitError
+	if err := b.process.Cmd.Wait(); !errors.As(err, &exitErr) {
+		t.Fatalf("the broker did not exit nonzero after an unhandled rejection: %v\n%s", err, b.stderr)
+	}
+
+	logged := readLog(t, b.log)
+	mintAt := strings.Index(logged, "/access_tokens")
+	revokeAt := strings.Index(logged, "DELETE https://api.github.com/installation/token")
+	if revokeAt < 0 {
+		t.Fatalf("the broker exited without revoking its token\n%s\n%s", logged, b.stderr)
+	}
+	// Order matters: a revoke that lands after the exit is not a revoke.
+	if mintAt < 0 || revokeAt < mintAt {
+		t.Fatalf("the revoke did not follow the mint\n%s", logged)
+	}
+	if !strings.Contains(b.stderr.String(), "unhandled rejection, revoking and exiting") {
+		t.Fatalf("the exit did not say why\n%s", b.stderr)
+	}
+}
+
+// A polite signal is this broker's common death: `crew-sandbox run` sends SIGTERM here
+// when the operator cancels, and launchd sends it on stop or restart. Node's default
+// handling for SIGTERM and SIGINT exits at once, which strands every token in the map
+// for up to an hour, so both must take the same revoke-and-exit path the fatal
+// rejection takes.
+func TestSignalsRevokeTokensBeforeExit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		signal syscall.Signal
+		code   int
+	}{
+		{"SIGTERM", syscall.SIGTERM, 143},
+		{"SIGINT", syscall.SIGINT, 130},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := startFakeBroker(t, fakeGitHubOptions{})
+			// Two tokens, because the sweep has to find everything the broker holds
+			// rather than the one the request happened to name.
+			mint(t, b.socket, "signal-one")
+			mint(t, b.socket, "signal-two")
+
+			if err := b.process.Cmd.Process.Signal(tc.signal); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- b.process.Cmd.Wait() }()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(20 * time.Second):
+				_ = b.process.Cmd.Process.Kill()
+				t.Fatalf("the broker never exited after %s\n%s", tc.name, b.stderr)
+			}
+
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatalf("the broker did not exit nonzero after %s: %v\n%s", tc.name, err, b.stderr)
+			}
+			// The status a shell reports for a process that died from that signal, so a
+			// parent that asked for the stop still sees the stop happened.
+			if got := exitErr.ExitCode(); got != tc.code {
+				t.Errorf("exit status after %s = %d, want %d", tc.name, got, tc.code)
+			}
+
+			logged := readLog(t, b.log)
+			if revokes := strings.Count(logged, "DELETE https://api.github.com/installation/token"); revokes != 2 {
+				t.Fatalf("%s revoked %d of the 2 tokens it held\n%s\n%s", tc.name, revokes, logged, b.stderr)
+			}
+			// Order matters: a revoke that lands after the exit is not a revoke.
+			mintAt := strings.Index(logged, "/access_tokens")
+			revokeAt := strings.Index(logged, "DELETE https://api.github.com/installation/token")
+			if mintAt < 0 || revokeAt < mintAt {
+				t.Fatalf("the revoke did not follow the mint\n%s", logged)
+			}
+			if !strings.Contains(b.stderr.String(), tc.name+" received, revoking and exiting") {
+				t.Fatalf("the exit did not say why\n%s", b.stderr)
+			}
+		})
+	}
+}
+
+// The cap is what stops a dying broker from living forever on a GitHub call that never
+// answers. Without it this test never returns.
+func TestFatalErrorExitsWhenTheRevokeHangs(t *testing.T) {
+	b := startFatalBroker(t, "1")
+	mint(t, b.socket, "fatal-hang")
+
+	done := make(chan error, 1)
+	go func() { done <- b.process.Cmd.Wait() }()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(20 * time.Second):
+		_ = b.process.Cmd.Process.Kill()
+		t.Fatalf("the broker never exited; the revoke cap did not fire\n%s", b.stderr)
+	}
+
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("the broker did not exit nonzero with a hung revoke: %v\n%s", err, b.stderr)
+	}
+	if log := readLog(t, b.log); !strings.Contains(log, "DELETE https://api.github.com/installation/token") {
+		t.Fatalf("the broker did not attempt the revoke\n%s", log)
+	}
+	if !strings.Contains(b.stderr.String(), "revoke before exit hit the 3000ms cap") {
+		t.Fatalf("the exit did not report the cap\n%s", b.stderr)
+	}
+	if skipped := strings.Contains(b.stderr.String(), "revoke before exit failed"); skipped {
+		t.Fatalf("the hung revoke unwound as an error instead of the cap\n%s", b.stderr)
+	}
+}
+
+// fakeBroker is a running broker whose GitHub is testdata/fake-github.mjs: it answers
+// the mint and the revoke and records every request in log. That preload is the only
+// way to watch what the broker does on the way out without real credentials.
+type fakeBroker struct {
+	process *Process
+	stderr  *syncBuffer
+	log     string
+	socket  string
+}
+
+// fakeGitHubOptions selects what the fake GitHub does beyond answering requests.
+type fakeGitHubOptions struct {
+	// rejectOnMint delivers an unhandled rejection once a token is in the broker's
+	// map, so the test can prove the fatal path revokes before it exits.
+	rejectOnMint bool
+	// hangRevoke makes the revoke never settle, so the test can prove the broker's own
+	// cap ends the process rather than waiting on GitHub forever.
+	hangRevoke bool
+}
+
+// startFakeBroker launches the broker with the fake GitHub preloaded.
+func startFakeBroker(t *testing.T, opts fakeGitHubOptions) *fakeBroker {
+	t.Helper()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not on PATH")
+	}
+	harness, err := filepath.Abs(filepath.Join("testdata", "fake-github.mjs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Set before Command builds the child, which inherits this process's environment.
+	logPath := filepath.Join(t.TempDir(), "github.log")
+	t.Setenv("CREW_TEST_GITHUB_LOG", logPath)
+	if opts.rejectOnMint {
+		t.Setenv("CREW_TEST_GITHUB_REJECT_ON_MINT", "1")
+	}
+	if opts.hangRevoke {
+		t.Setenv("CREW_TEST_GITHUB_HANG", "1")
+	}
+
+	socket := freeSocket(t)
+	p, stderr := startBroker(t, socket, "--import="+harness)
+	return &fakeBroker{process: p, stderr: stderr, log: logPath, socket: socket}
+}
+
+// startFatalBroker is startFakeBroker preloaded to deliver an unhandled rejection once
+// a token has been minted. hang makes the fake's revoke never settle.
+func startFatalBroker(t *testing.T, hang string) *fakeBroker {
+	t.Helper()
+	return startFakeBroker(t, fakeGitHubOptions{rejectOnMint: true, hangRevoke: hang != ""})
+}
+
+// startBroker launches the real broker on socket and waits for its health route. The
+// nodeFlags are spliced in ahead of the script. It returns the process and its stderr.
+func startBroker(t *testing.T, socket string, nodeFlags ...string) (*Process, *syncBuffer) {
+	t.Helper()
+	p, err := Command(context.Background(), Config{
+		AppID:          "12345",
+		PrivateKey:     testPrivateKey(t),
+		Repos:          []byte("aditya-sathish-rao/crew-sandbox\n"),
+		Socket:         socket,
+		InstallationID: "999",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Cleanup)
+
+	if len(nodeFlags) > 0 {
+		args := append([]string{p.Cmd.Args[0]}, nodeFlags...)
+		p.Cmd.Args = append(args, p.Cmd.Args[1:]...)
+	}
+
+	var stderr syncBuffer
+	p.Cmd.Stderr = &stderr
+	if err := p.Cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = p.Cmd.Process.Kill()
+		_ = p.Cmd.Wait()
+	})
+	waitForHealth(t, socket, &stderr)
+	return p, &stderr
+}
+
+// mint asks the broker for one token. A fatal-path test only needs the broker to be
+// holding a token it must revoke on the way out.
+func mint(t *testing.T, socket, task string) {
+	t.Helper()
+	body := strings.NewReader(
+		fmt.Sprintf(`{"task":%q,"repo":"aditya-sathish-rao/crew-sandbox"}`, task),
+	)
+	response, err := clientOn(socket).Post(brokerURL()+"/token", "application/json", body)
+	if err != nil {
+		t.Fatalf("mint %s: %v", task, err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(io.LimitReader(response.Body, 512))
+		t.Fatalf("mint %s = %d: %s", task, response.StatusCode, payload)
+	}
+}
+
+// rawStatus writes bytes straight to a socket, so a request Go's client would refuse
+// to build still reaches the server. It returns the status code.
+func rawStatus(t *testing.T, socket, raw string) int {
+	t.Helper()
+	conn, err := net.DialTimeout("unix", socket, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("reading the status line: %v", err)
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		t.Fatalf("unexpected status line %q", line)
+	}
+	code, err := strconv.Atoi(fields[1])
+	if err != nil {
+		t.Fatalf("unexpected status line %q", line)
+	}
+	return code
+}
+
+func readLog(t *testing.T, path string) string {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading the fake GitHub log: %v", err)
+	}
+	return string(body)
+}
+
+// mintBody is the body the broker sent to the access-token endpoint, as the fake
+// GitHub recorded it: the request line is followed by its BODY line.
+func mintBody(t *testing.T, path string) string {
+	t.Helper()
+	lines := strings.Split(readLog(t, path), "\n")
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "POST https://api.github.com/app/installations/") ||
+			!strings.HasSuffix(line, "/access_tokens") {
+			continue
+		}
+		if i+1 < len(lines) && strings.HasPrefix(lines[i+1], "BODY ") {
+			return strings.TrimPrefix(lines[i+1], "BODY ")
+		}
+		t.Fatalf("the fake recorded no body for the mint\n%s", strings.Join(lines, "\n"))
+	}
+	t.Fatalf("the broker never asked for a token\n%s", strings.Join(lines, "\n"))
+	return ""
+}
+
+// brokerURL is the placeholder base the socket client dials: a Unix socket has no
+// host, so the name is never resolved.
+func brokerURL() string {
+	return "http://broker"
+}
+
+// clientOn is the legitimate caller: it dials the broker's socket, which the kernel
+// admits because this process is the account that owns it.
+func clientOn(socket string) *http.Client {
+	return &http.Client{Timeout: 5 * time.Second, Transport: unixTransport(socket)}
 }
 
 // testPrivateKey mints a throwaway RSA key so the broker's startup validation
@@ -108,32 +479,42 @@ func testPrivateKey(t *testing.T) string {
 	}))
 }
 
-func freePort(t *testing.T) int {
+// shortTempDir is a temp directory with a short name. `sun_path` is 104 bytes on
+// darwin, terminator included, and the broker refuses a longer socket path rather
+// than failing inside bind; `t.TempDir()` embeds the test's name and can exceed that
+// on a machine whose TMPDIR is already deep, which would make the length limit look
+// like a broker bug.
+func shortTempDir(t *testing.T) string {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	dir, err := os.MkdirTemp("", "cb-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
-	return port
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
-func waitForHealth(t *testing.T, url string) {
+// freeSocket is a path in a fresh temp directory, so each test gets a socket of its
+// own. The broker replaces the old port with a socket, so there is no port to race
+// for and nothing to bind before the test starts.
+func freeSocket(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(shortTempDir(t), "crew-sandbox", "broker.sock")
+}
+
+func waitForHealth(t *testing.T, socket string, stderr *syncBuffer) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		response, err := testHTTPClient.Get(url)
+		response, err := clientOn(socket).Get(brokerURL() + "/health")
 		if err == nil {
 			_ = response.Body.Close()
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("%s did not start listening", url)
+	t.Fatalf("%s did not start listening\n%s", socket, stderr)
 }
-
-var testHTTPClient = &http.Client{Timeout: 5 * time.Second}
 
 // syncBuffer collects the broker's stderr so a failure can quote it. The test
 // reads it only after the process is gone, so no lock is needed.

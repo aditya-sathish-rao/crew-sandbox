@@ -131,11 +131,12 @@ provision:
           oif lo accept
           ct state established,related accept
           # 3128 is the egress proxy and 3130 is the model gateway, both reached on
-          # the guest's gateway. They are the only ports out. The token broker's
-          # 3129 is deliberately absent: it is an operator tool, and while it
-          # authenticates no caller a crewmate could mint itself a GitHub token.
-          # Reopen it only with the per-task secret that phase 4's spawn path
-          # injects, and assert it in checks/root.sh.
+          # the guest's gateway. They are the only ports out. The token broker is
+          # deliberately absent and is not a port at all: it listens on a Unix socket
+          # under the operator's home, which this guest has no path to and which the
+          # kernel refuses another account at connect. Reopen a TCP port for it only
+          # with per-task authentication on the socket, and assert it in
+          # checks/root.sh.
           ip daddr $gw tcp dport 3128 accept
           ip daddr $gw tcp dport 3130 accept
         }

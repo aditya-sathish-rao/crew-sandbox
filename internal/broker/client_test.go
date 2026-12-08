@@ -3,24 +3,40 @@ package broker
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
+// serveOnSocket runs handler on a Unix socket and returns its path. The client dials
+// a socket, not a port, because that is what authenticates it to the broker; a test
+// that served over TCP would be testing an endpoint the broker no longer has.
+func serveOnSocket(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	socket := filepath.Join(shortTempDir(t), "broker.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: handler}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	return socket
+}
+
 func TestRevokeAll(t *testing.T) {
-	server := httptest.NewServer(
-		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	socket := serveOnSocket(t, http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost || r.URL.Path != "/revoke-all" {
 				t.Errorf("got %s %s, want POST /revoke-all", r.Method, r.URL.Path)
 			}
 			_, _ = io.WriteString(w, `{"tasks":3,"revoked":2}`)
-		}),
-	)
-	defer server.Close()
+		},
+	))
 
-	got, err := RevokeAll(context.Background(), server.URL)
+	got, err := RevokeAll(context.Background(), socket)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,14 +46,13 @@ func TestRevokeAll(t *testing.T) {
 }
 
 func TestRevokeAllReportsError(t *testing.T) {
-	server := httptest.NewServer(
-		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	socket := serveOnSocket(t, http.HandlerFunc(
+		func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "broker is broken", http.StatusInternalServerError)
-		}),
-	)
-	defer server.Close()
+		},
+	))
 
-	if _, err := RevokeAll(context.Background(), server.URL); err == nil {
+	if _, err := RevokeAll(context.Background(), socket); err == nil {
 		t.Fatal("RevokeAll succeeded on a 500 response")
 	}
 }
@@ -46,14 +61,13 @@ func TestMintAsksForOneTaskAndOneRepository(t *testing.T) {
 	var got struct {
 		method, path, body string
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	socket := serveOnSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		got.method, got.path, got.body = r.Method, r.URL.Path, string(body)
 		_, _ = io.WriteString(w, `{"token":"ghs_test","expires_at":"2026-01-01T00:00:00Z"}`)
 	}))
-	defer server.Close()
 
-	minted, err := Mint(context.Background(), server.URL, "task-1", "acme/widget")
+	minted, err := Mint(context.Background(), socket, "task-1", "acme/widget")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,13 +86,12 @@ func TestMintCarriesTheBrokersRefusal(t *testing.T) {
 	// A refusal's message names which lock refused (the allowlist, or a task that
 	// already holds a token). Collapsing it to a status code loses the only part the
 	// operator can act on.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	socket := serveOnSocket(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = io.WriteString(w, `{"error":"acme/widget is not in the broker allowlist"}`)
 	}))
-	defer server.Close()
 
-	_, err := Mint(context.Background(), server.URL, "task-1", "acme/widget")
+	_, err := Mint(context.Background(), socket, "task-1", "acme/widget")
 	if err == nil {
 		t.Fatal("Mint succeeded on a 403")
 	}
@@ -88,15 +101,14 @@ func TestMintCarriesTheBrokersRefusal(t *testing.T) {
 }
 
 func TestReposReadsTheAllowlistTheBrokerEnforces(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	socket := serveOnSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/health" {
 			t.Errorf("asked %s %s, want GET /health", r.Method, r.URL.Path)
 		}
 		_, _ = io.WriteString(w, `{"ok":true,"issued":0,"repos":["acme/widget","acme/gadget"]}`)
 	}))
-	defer server.Close()
 
-	repos, err := Repos(context.Background(), server.URL)
+	repos, err := Repos(context.Background(), socket)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,13 +119,12 @@ func TestReposReadsTheAllowlistTheBrokerEnforces(t *testing.T) {
 
 func TestRevokeNamesTheTask(t *testing.T) {
 	var method, path string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	socket := serveOnSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		method, path = r.Method, r.URL.Path
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	defer server.Close()
 
-	if err := Revoke(context.Background(), server.URL, "task-1"); err != nil {
+	if err := Revoke(context.Background(), socket, "task-1"); err != nil {
 		t.Fatal(err)
 	}
 	if method != http.MethodDelete || path != "/token/task-1" {

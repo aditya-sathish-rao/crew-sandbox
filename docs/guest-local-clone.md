@@ -68,10 +68,10 @@ branch. Pushing a branch is exactly the operation it was built to authorize, and
 keeps the "the guest holds no long-lived credential" property: the tokens are minted for
 the clone and again for the push, and revoked at teardown.
 
-The mint call is the CLI's, on host loopback, as the operator. The guest never talks
-to the broker and the broker's port stays closed to it, so nothing about repository
-mode weakens the default-deny egress rule or the absence of caller authentication on
-the broker.
+The mint call is the CLI's, over the broker's Unix socket, as the operator. The guest
+never talks to the broker and has no route to its socket - there is no TCP listener at
+all - so nothing about repository mode weakens the default-deny egress rule or the
+broker's caller authentication.
 
 The alternative - mounting the host's working tree read-only and letting the agent
 copy it in - keeps the review step but drags the entire host tree through the
@@ -82,7 +82,7 @@ checkout (untracked files, `.env`). Cloning from the broker's token is cleaner.
 
 | File | Change |
 | --- | --- |
-| `cmd/crew-sandbox/main.go` | `--repository OWNER/NAME`, `--task NAME` and `--broker-port PORT` alongside `--workspace`; with `--repository` no host mount is created at all and the command runs in `/home/agent/work/<task>`. `--workspace --writable` keeps working, and keeps printing the host-code-execution warning it now prints. `check` takes `--repository` so the guest phase can assert the repository-mode case. |
+| `cmd/crew-sandbox/main.go` | `--repository OWNER/NAME`, `--task NAME` and `--broker-socket PATH` alongside `--workspace`; with `--repository` no host mount is created at all and the command runs in `/home/agent/work/<task>`. `--workspace --writable` keeps working, and keeps printing the host-code-execution warning it now prints. `check` takes `--repository` so the guest phase can assert the repository-mode case. |
 | `cmd/crew-sandbox/repository.go` | The mode itself: repository and task validation, the broker preflight and mint, the credential file, clone, the replacement minted for the push, push, and revoke. |
 | `internal/broker/client.go` | `Repos`, `Mint`, `Replace` and `Revoke`: the allowlist a run checks, the token it clones with, the fresh token it mints for the push in place of that one, and the revoke at teardown. |
 | `internal/lima/lima.go` | `RunInput`, so the token crosses into the guest on stdin rather than in an argv or a host file. The mount model is unchanged: mounts are already optional and exact-matched, so repository mode simply asks for none, and an instance that still carries one is refused. |

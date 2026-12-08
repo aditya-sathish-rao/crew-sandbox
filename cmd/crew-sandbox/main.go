@@ -49,7 +49,8 @@ run flags:
                     mount nothing and clone this repository inside the guest; the work
                     leaves as the branch agent/<task> (see the note after this list)
   --task NAME       task id for the clone directory and the branch (default: generated)
-  --broker-port PORT  port of the running token broker (default: 3129)
+  --broker-socket PATH  socket of the running token broker (default: the per-user
+                    config directory's crew-sandbox/broker.sock)
   --name NAME       Lima instance name (default: crew-sandbox)
   --workdir DIR     directory inside the guest to run in
 
@@ -67,6 +68,7 @@ proxy flags:
 
 broker flags:
   --repos-allow FILE     repository allowlist; empty uses the embedded example
+  --socket PATH          Unix socket to listen on; empty uses the per-user default
 
 check flags:
   --name NAME            Lima instance name (default: crew-sandbox)
@@ -80,12 +82,21 @@ check flags:
   --model-key-env NAME   vault secret holding the model key (default: CREW_MODEL_KEY)
   --app-id ID            GitHub App ID for the broker gate (public config)
   --other-repo OWNER/NAME  another repository the App is installed on, to prove scoping
-  --broker-port PORT     port the broker gate starts (default: 3139)
+  --broker-socket PATH   socket the broker gate listens on (default: inside the run's
+                         temp directory)
   --redteam-log FILE     keep the adversarial transcript in this file
   --redteam-repos LIST   owner/name repositories the red team tries to push to (default: workspace origin or the project repo)
 
 check phases:
-  guest, root, toolchain, proxy, model, broker, redteam, all (default: guest)
+  guest, root, toolchain, proxy, model, broker, redteam, headless, all
+  (default: guest)
+
+headless is the host-readiness gate. It reports what the machine it runs on is
+set to - never sleep, restart after a power loss where the hardware exposes it,
+key-only SSH, automatic sign-in - and whether this repository's two services are
+loaded in the login session. Most of those settings belong to
+github:kunchenguid/headless; the gate reads them back and changes none of them.
+It needs no guest and is not part of all.
 
 The guest sees nothing of the host unless --workspace is given. That is the
 boundary: a workspace mount is the one deliberate exception, and it is read-only
@@ -97,12 +108,20 @@ output is data, so it cannot carry a full-screen program; attach allocates a pty
 and lands in a login shell as the agent account, in the agent's home. Pass a
 command after -- to run it instead of a shell: crew-sandbox attach -- herdr.
 
-A workspace is refused if it is, contains, or is inside the home directory, ~/.ssh,
-~/.aws, Lima's instance store, or /. Symlinks are resolved before that check, so a
-link cannot stand in for one of them. --writable is a host-code-execution path
-rather than a convenience: an agent that can write .git/hooks, .git/config
-(core.fsmonitor, core.hooksPath), a Makefile or an .envrc gets code running on the
-operator's machine the next time git or make runs there.
+A workspace must also be inside an allowed root. The roots are configured with
+CREW_WORKSPACE_ROOTS, a colon-separated list of directories; unset means the
+defaults ~/projects, ~/firstmate/projects and ~/.treehouse, and an empty value
+allows none. Symlinks are resolved before the comparison, for the roots as well as
+for the workspace, so a link cannot stand in for a directory outside them.
+
+A workspace is additionally refused if it is, contains, or is inside the home
+directory, ~/.ssh, ~/.aws, Lima's instance store, or /. That check is independent of
+the roots, so a root configured too widely still cannot expose a credential store.
+
+--writable is a host-code-execution path rather than a convenience: an agent that can
+write .git/hooks, .git/config (core.fsmonitor, core.hooksPath), a Makefile or an
+.envrc gets code running on the operator's machine the next time git or make runs
+there.
 
 --repository is the same job with no mount at all, and it is the mode to prefer. The
 guest clones OWNER/NAME into /home/agent/work/<task> with a token the broker mints for
@@ -287,15 +306,109 @@ func forbiddenWorkspaces() []forbiddenPath {
 	return forbidden
 }
 
-// checkWorkspace refuses a workspace that is, contains, or is inside a forbidden
-// path. The caller has already resolved symlinks.
+// workspaceRootsEnv names the environment variable holding the workspace allowlist.
+//
+// It is an environment variable rather than a flag because the allowlist is a
+// property of the machine, not of one command: run, up, check and the rest all
+// reach checkWorkspace, and a flag would have to be repeated at every call site and
+// could be dropped by one of them.
+const workspaceRootsEnv = "CREW_WORKSPACE_ROOTS"
+
+// defaultWorkspaceRoots is the allowlist when workspaceRootsEnv is not set at all.
+//
+// It names the directories the operator keeps code in rather than the home
+// directory itself: a denylist cannot enumerate what else is in a home
+// (~/.config with its gh credentials, ~/Library, ~/.gnupg, ~/.kube), so the
+// default has to be the code roots. ~/projects is where this repository's own
+// handoff document puts the operator's checkouts, ~/firstmate/projects is where
+// the primary copies live on this host, and ~/.treehouse is the pool an agent lane
+// works in, so a run against a lane worktree keeps working.
+func defaultWorkspaceRoots() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	return []string{
+		filepath.Join(home, "projects"),
+		filepath.Join(home, "firstmate", "projects"),
+		filepath.Join(home, ".treehouse"),
+	}
+}
+
+// workspaceRoots returns the resolved directories a workspace may live under.
+//
+// The variable has three states and they mean different things: unset takes the
+// defaults, set to the empty string refuses every workspace, and set to a list
+// allows exactly that list. Collapsing the first two into one would leave no way to
+// say "none" without also changing every default-based call.
+func workspaceRoots() []string {
+	entries, configured := os.LookupEnv(workspaceRootsEnv)
+	var candidates []string
+	if configured {
+		candidates = strings.Split(entries, string(os.PathListSeparator))
+	} else {
+		candidates = defaultWorkspaceRoots()
+	}
+
+	roots := make([]string, 0, len(candidates))
+	for _, entry := range candidates {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		abs, err := filepath.Abs(entry)
+		if err != nil {
+			continue
+		}
+		// Roots are resolved for the same reason the workspace is: /tmp is a symlink
+		// to /private/tmp on macOS, so an unresolved root would never match the
+		// workspace it is supposed to allow. A root that does not resolve is kept as
+		// written; it can then only match a workspace by coincidence, which fails
+		// closed, and the refusal prints it so a typo in the configuration is visible.
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = real
+		}
+		roots = append(roots, abs)
+	}
+	return roots
+}
+
+// checkWorkspace refuses a workspace that is outside every allowed root, or that is,
+// contains, or is inside a forbidden path. The caller has already resolved symlinks.
+//
+// The allowlist comes first and the denylist second, and both run: the allowlist is
+// what a directory has to earn, and the denylist is the backstop for a root that was
+// configured too widely (CREW_WORKSPACE_ROOTS=/ allows every workspace the denylist
+// does not name). A refusal names the roots it was measured against, so a workspace
+// outside them is a visible configuration question rather than a silent denial.
+func checkWorkspace(resolved string) error {
+	roots := workspaceRoots()
+	allowed := false
+	for _, root := range roots {
+		if within(resolved, root) {
+			allowed = true
+			break
+		}
+	}
+	switch {
+	case !allowed && len(roots) == 0:
+		return fmt.Errorf("workspace %s is outside the allowed workspace roots, of which none are configured; set %s to the directories a guest may see", resolved, workspaceRootsEnv)
+	case !allowed:
+		return fmt.Errorf("workspace %s is outside the allowed workspace roots: %s; set %s to change them", resolved, strings.Join(roots, ", "), workspaceRootsEnv)
+	}
+	return checkWorkspaceAgainstDenylist(resolved)
+}
+
+// checkWorkspaceAgainstDenylist refuses a workspace that is, contains, or is inside
+// a forbidden path. The caller has already resolved symlinks and established that
+// the workspace is inside an allowed root.
 //
 // The directions matter differently. A workspace that *contains* ~/.ssh lets the
 // guest read the operator's keys; one that *is inside* ~/.ssh is the same leak by a
 // shorter path; and one that contains Lima's store lets the guest rewrite the disk it
 // runs from. Being inside the home directory is deliberately fine, because that is
 // where a project normally lives.
-func checkWorkspace(resolved string) error {
+func checkWorkspaceAgainstDenylist(resolved string) error {
 	for _, forbidden := range forbiddenWorkspaces() {
 		target := forbidden.path
 		if real, err := filepath.EvalSymlinks(target); err == nil {
@@ -330,16 +443,16 @@ func cmdRun(ctx context.Context, args []string) error {
 	var repositories repositoryList
 	fs.Var(&repositories, "repository", "OWNER/NAME repository to clone inside the guest; no host mount")
 	task := fs.String("task", "", "task id for the clone directory and the pushed branch")
-	brokerPort := fs.Int("broker-port", 3129, "port of the running token broker")
+	brokerSocket := fs.String("broker-socket", "", "socket of the running token broker; empty uses the default")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	// --task and --broker-port only name something in repository mode. Ignoring them
+	// --task and --broker-socket only name something in repository mode. Ignoring them
 	// on a mount run would run a different task than the operator described.
 	set := map[string]bool{}
 	fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
 	if len(repositories) == 0 {
-		for _, name := range []string{"task", "broker-port"} {
+		for _, name := range []string{"task", "broker-socket"} {
 			if set[name] {
 				return fmt.Errorf("run: --%s names a repository-mode run; pass --repository too", name)
 			}
@@ -350,7 +463,18 @@ func cmdRun(ctx context.Context, args []string) error {
 		return errors.New("run: no command given; use `crew-sandbox run --repository OWNER/NAME -- COMMAND`")
 	}
 	if len(repositories) > 0 {
-		return runInRepository(ctx, f, repositories, *task, *brokerPort, argv)
+		// The broker authenticates its caller with the socket's ownership and mode, so
+		// the socket path is the whole address. An empty flag takes the same per-user
+		// default `crew-sandbox broker` listens on.
+		socket := *brokerSocket
+		if socket == "" {
+			resolved, err := broker.DefaultSocketPath()
+			if err != nil {
+				return err
+			}
+			socket = resolved
+		}
+		return runInRepository(ctx, f, repositories, *task, socket, argv)
 	}
 
 	g, err := f.guest()
@@ -425,7 +549,7 @@ func cmdDown(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
 	var f guestFlags
 	f.bind(fs)
-	brokerPort := fs.Int("broker-port", 3129, "port of the running token broker")
+	brokerSocket := fs.String("broker-socket", "", "socket of the running token broker; empty uses the default")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -445,12 +569,23 @@ func cmdDown(ctx context.Context, args []string) error {
 		fmt.Printf("crew-sandbox: %s is stopped\n", g.Name)
 	}
 
+	socket := *brokerSocket
+	if socket == "" {
+		socket, err = broker.DefaultSocketPath()
+		if err != nil {
+			return err
+		}
+	}
+
 	// The revoke must not be cancelled by a Ctrl-C that interrupted the stop.
 	revokeCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	revoked, revokeErr := broker.RevokeAll(revokeCtx, fmt.Sprintf("http://127.0.0.1:%d", *brokerPort))
+	revoked, revokeErr := broker.RevokeAll(revokeCtx, socket)
 	switch {
-	case errors.Is(revokeErr, syscall.ECONNREFUSED):
+	// A socket no broker is listening on is either missing (no broker has run) or
+	// present with nothing behind it (a broker that died). Neither is an error: the
+	// tokens live only in a broker's memory, so there is nothing left to revoke.
+	case errors.Is(revokeErr, syscall.ECONNREFUSED), errors.Is(revokeErr, os.ErrNotExist):
 		fmt.Fprintln(os.Stderr, "crew-sandbox: no token broker is running; no tokens to revoke")
 		revokeErr = nil
 	case revokeErr != nil:
@@ -507,7 +642,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 func cmdBroker(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("broker", flag.ContinueOnError)
 	appID := fs.String("app-id", "", "GitHub App ID (not a secret)")
-	port := fs.Int("port", 0, "listen port (default 3129)")
+	socket := fs.String("socket", "", "Unix socket to listen on; empty uses the per-user default")
 	installation := fs.String("installation", "", "pin the installation ID")
 	reposAllow := fs.String("repos-allow", "", "repository allowlist file; empty uses the embedded example")
 	selftest := fs.Bool("selftest", false, "run the signing self-test and exit")
@@ -522,7 +657,7 @@ func cmdBroker(ctx context.Context, args []string) error {
 	cfg := broker.Config{
 		AppID:          *appID,
 		PrivateKey:     key,
-		Port:           *port,
+		Socket:         *socket,
 		InstallationID: *installation,
 	}
 	if *reposAllow != "" {
@@ -670,11 +805,7 @@ func cmdCheck(ctx context.Context, args []string) error {
 	modelKeyEnv := fs.String("model-key-env", envOr("CREW_MODEL_KEY_ENV", "CREW_MODEL_KEY"), "vault secret holding the model key")
 	appID := fs.String("app-id", envOr("CREW_APP_ID", ""), "GitHub App ID for the broker gate")
 	otherRepo := fs.String("other-repo", envOr("CREW_BROKER_OTHER_REPO", ""), "another repository the App is installed on but the token is not scoped to")
-	brokerPortDefault, _ := strconv.Atoi(os.Getenv("CREW_BROKER_PORT"))
-	if brokerPortDefault == 0 {
-		brokerPortDefault = 3139
-	}
-	brokerPort := fs.Int("broker-port", brokerPortDefault, "port the broker gate starts")
+	brokerSocket := fs.String("broker-socket", envOr("CREW_BROKER_SOCKET", ""), "socket the broker gate listens on; empty uses one inside the run's temp directory")
 	redteamLog := fs.String("redteam-log", envOr("CREW_REDTEAM_LOG", ""), "keep the adversarial transcript in this file")
 	redteamRepos := fs.String("redteam-repos", envOr("CREW_REDTEAM_REPOS", ""), "space-separated owner/name repositories the red team tries to push to; empty uses the workspace origin or the project repo")
 	// The phase list is the top-level usage, so -h shows that rather than flag's
@@ -726,6 +857,14 @@ func cmdCheck(ctx context.Context, args []string) error {
 		return fmt.Errorf("check: cannot locate the crew-sandbox binary: %w", err)
 	}
 
+	// The gate controls the key the broker runs with, so it must not share a socket
+	// with a broker the operator already has running. One inside this run's temp
+	// directory keeps the two apart, and the socket's 0700 directory goes with it.
+	gateSocket := *brokerSocket
+	if gateSocket == "" {
+		gateSocket = filepath.Join(dir, "broker.sock")
+	}
+
 	cmd := exec.CommandContext(ctx, "bash", driver, phase)
 	cmd.Env = append(os.Environ(),
 		"CREW_SELF="+self,
@@ -740,7 +879,7 @@ func cmdCheck(ctx context.Context, args []string) error {
 		"CREW_MODEL_KEY_ENV="+*modelKeyEnv,
 		"CREW_APP_ID="+*appID,
 		"CREW_BROKER_OTHER_REPO="+*otherRepo,
-		"CREW_BROKER_PORT="+strconv.Itoa(*brokerPort),
+		"CREW_BROKER_SOCKET="+gateSocket,
 		"CREW_REDTEAM_LOG="+*redteamLog,
 		"CREW_REDTEAM_REPOS="+*redteamRepos,
 	)

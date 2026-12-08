@@ -50,7 +50,7 @@ let
     };
     broker = {
       appID = "123";
-      port = 3129;
+      socketPath = "/Users/operator/Library/Application Support/crew-sandbox/broker.sock";
     };
     proxy.extraArgs = [
       "--model-token-file"
@@ -63,6 +63,12 @@ let
   };
 
   inherit (full) config;
+
+  # The label launchd and the readiness gate both use. nix-darwin prefixes every
+  # service with `launchd.labelPrefix`, so the bare name is not the label and a
+  # `launchctl print` for it would say the service is not loaded.
+  proxyLabel = proxy.Label;
+  brokerLabel = broker.Label;
 
   # The plist is generated from `serviceConfig`, which is what launchd reads.
   proxy = config.launchd.user.agents.crew-sandbox-proxy.serviceConfig;
@@ -116,7 +122,16 @@ let
 
     # The App ID is public configuration, so it is a flag rather than a secret.
     "the broker names its app id" = lib.hasInfix "--app-id 123" (joined brokerArgs);
-    "the broker listens on its own port" = lib.hasInfix "--port 3129" (joined brokerArgs);
+
+    # The socket is the broker's authentication, so the flag that names it is the
+    # difference between a mint for the operator's account and a mint for anyone on
+    # the machine. The path is asserted whole, not just the flag, because a socket
+    # outside the primary user's home would be an account boundary in the wrong place.
+    "the broker listens on its own socket" =
+      lib.hasInfix "--socket /Users/operator/Library/Application Support/crew-sandbox/broker.sock" (
+        joined brokerArgs
+      );
+    "the broker has no TCP port" = !(lib.hasInfix "--port" (joined brokerArgs));
 
     # Each service has one argument: the wrapper, which carries the flags. A
     # hand-built multi-argument list is how a quoting bug gets in.
@@ -131,6 +146,26 @@ let
     # parent directory is missing never spawns. Activation has to make it.
     "the log directory is created at activation" =
       lib.hasInfix cfgLogDir config.system.activationScripts.crew-sandbox-logdir.text;
+
+    # The label, not the bare name: nix-darwin writes `org.nixos.<name>` (from
+    # `launchd.labelPrefix`) and that is what `crew-sandbox check headless` asks
+    # launchd for. A name that drifted apart from the gate would make a configured
+    # host read as unloaded.
+    "the proxy carries nix-darwin's label prefix" = proxyLabel == "org.nixos.crew-sandbox-proxy";
+    "the broker carries nix-darwin's label prefix" = brokerLabel == "org.nixos.crew-sandbox-broker";
+
+    # The headless settings belong to `github:kunchenguid/headless`, so this
+    # module must name none of them: never sleep, restart after a power failure,
+    # automatic sign-in. Two owners for one setting is the failure this asserts
+    # against, and `crew-sandbox check headless` reports what the machine applied.
+    "the module sets no power settings" =
+      config.power.sleep.computer == null
+      && config.power.sleep.display == null
+      && config.power.sleep.harddisk == null
+      && config.power.sleep.allowSleepByPowerButton == null
+      && config.power.restartAfterPowerFailure == null
+      && config.power.restartAfterFreeze == null;
+    "the module sets no automatic sign-in" = config.system.defaults.loginwindow.autoLoginUser == null;
 
     # Disabling the module leaves launchd untouched.
     "a disabled module registers no agent" = disabled.config.launchd.user.agents == { };

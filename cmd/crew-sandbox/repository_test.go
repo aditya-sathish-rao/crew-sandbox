@@ -7,12 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -34,9 +31,12 @@ type brokerRequest struct {
 
 // fakeBroker answers the three routes a repository-mode run uses and records
 // everything it was asked, so the test can assert on the conversation rather than on
-// the run's own report of it.
+// the run's own report of it. It listens on a Unix socket, like the real broker: the
+// socket is what authenticates a caller, so a fake on a TCP port would not exercise
+// the transport the run actually uses.
 type fakeBroker struct {
-	server *httptest.Server
+	server *http.Server
+	socket string
 	repos  []string
 	// mintStatus, when set, makes POST /token fail with that status and a message, so
 	// a refusal can be tested without a real GitHub App. mintFailAfter lets that many
@@ -74,7 +74,19 @@ func (b *fakeBroker) tokenFor(mint int) string {
 func newFakeBroker(t *testing.T, repos ...string) *fakeBroker {
 	t.Helper()
 	b := &fakeBroker{repos: repos, held: map[string]string{}}
-	b.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// `sun_path` is 104 bytes on darwin, so the socket lives directly under the
+	// shortest temp root the test can use rather than under its own long temp path.
+	dir, err := os.MkdirTemp("/tmp", "crewb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	b.socket = filepath.Join(dir, "b.sock")
+	listener, err := net.Listen("unix", b.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.server = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		b.mu.Lock()
 		b.requests = append(b.requests, brokerRequest{Method: r.Method, Path: r.URL.Path, Body: string(body)})
@@ -133,18 +145,15 @@ func newFakeBroker(t *testing.T, repos ...string) *fakeBroker {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	t.Cleanup(b.server.Close)
+	})}
+	go func() { _ = b.server.Serve(listener) }()
+	t.Cleanup(func() { _ = b.server.Close() })
 	return b
 }
 
-func (b *fakeBroker) port(t *testing.T) string {
+func (b *fakeBroker) socketPath(t *testing.T) string {
 	t.Helper()
-	parsed, err := url.Parse(b.server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return parsed.Port()
+	return b.socket
 }
 
 func (b *fakeBroker) seen() []brokerRequest {
@@ -270,7 +279,7 @@ func TestRepositoryModeClonesAndPushesWithoutAHostMount(t *testing.T) {
 	env := newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
 
-	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"}); err != nil {
+	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "true"}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 
@@ -304,7 +313,7 @@ func TestRepositoryModeReturnsTheGuestExitStatus(t *testing.T) {
 	newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
 
-	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "sh", "-c", "exit 7"})
+	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "sh", "-c", "exit 7"})
 	var exit exitError
 	if !errors.As(err, &exit) {
 		t.Fatalf("repository mode did not return an exit status: %v", err)
@@ -321,7 +330,7 @@ func TestRepositoryModeKeepsTheTokenOutOfEveryArgv(t *testing.T) {
 	env := newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
 
-	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"}); err != nil {
+	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "true"}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if strings.Contains(env.gitArgv(t), testToken) {
@@ -348,7 +357,7 @@ func TestRepositoryModeHandsTheTokenToTheGuestAndTakesItBack(t *testing.T) {
 
 	observed := filepath.Join(env.home, "observed-token")
 	command := "test -x \"$HOME/.crew/task-1/credential.sh\" && cp \"$HOME/.crew/task-1/token\" " + observed
-	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "sh", "-c", command}); err != nil {
+	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "sh", "-c", command}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 
@@ -395,7 +404,7 @@ func TestPublishReplacesTheTokenTheCloneSpent(t *testing.T) {
 	broker := newFakeBroker(t, "acme/widget")
 	broker.cloneExpired = true
 
-	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"}); err != nil {
+	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "true"}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if !strings.Contains(env.gitArgv(t), "push --quiet origin refs/heads/agent/task-1") {
@@ -440,7 +449,7 @@ func TestASecondRunOfATaskIsRefusedInsteadOfTakingTheLiveToken(t *testing.T) {
 	broker := newFakeBroker(t, "acme/widget")
 	broker.hold("task-1", testToken)
 
-	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"})
+	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "true"})
 	if err == nil {
 		t.Fatal("a second run of the same task took over the live one")
 	}
@@ -467,7 +476,7 @@ func TestPublishRetriesOnceWithAFreshCredential(t *testing.T) {
 	broker := newFakeBroker(t, "acme/widget")
 	t.Setenv("FM_FAKE_GIT_FAIL_PUSHES", "1")
 
-	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"}); err != nil {
+	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "true"}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if pushes := strings.Count(env.gitArgv(t), "push --quiet origin refs/heads/agent/task-1"); pushes != 2 {
@@ -486,7 +495,7 @@ func TestPublishRetriesOnlyOnce(t *testing.T) {
 	broker := newFakeBroker(t, "acme/widget")
 	t.Setenv("FM_FAKE_GIT_FAIL_PUSHES", "9")
 
-	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"})
+	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "true"})
 	if err == nil {
 		t.Fatal("the run reported a publish that never happened")
 	}
@@ -509,7 +518,7 @@ func TestPublishSaysWhenTheBrokerCannotIssueACredential(t *testing.T) {
 	broker.mintMessage = "the App could not mint a token"
 	broker.mintFailAfter = 1
 
-	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"})
+	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "true"})
 	if err == nil {
 		t.Fatal("the run published without a credential for the push")
 	}
@@ -532,15 +541,16 @@ func TestRepositoryModeRefusesAnUnreachableBroker(t *testing.T) {
 	// fail the run before the agent starts rather than at the push.
 	t.Setenv("HOME", t.TempDir())
 	fakeLimactl(t, "")
-	// A port nothing is listening on: bind one, note it, and give it back.
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	// A socket path nothing is listening on: a directory the test owns, with no
+	// listener created.
+	dir, err := os.MkdirTemp("/tmp", "crewb")
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
-	listener.Close()
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	port := filepath.Join(dir, "b.sock")
 
-	err = run([]string{"run", "--repository", "acme/widget", "--broker-port", port, "--", "true"})
+	err = run([]string{"run", "--repository", "acme/widget", "--broker-socket", port, "--", "true"})
 	if err == nil {
 		t.Fatal("repository mode started with no broker running")
 	}
@@ -553,7 +563,7 @@ func TestRepositoryModeRefusesARepositoryTheBrokerWillNotMintFor(t *testing.T) {
 	newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
 
-	err := run([]string{"run", "--repository", "someone/else", "--broker-port", broker.port(t), "--", "true"})
+	err := run([]string{"run", "--repository", "someone/else", "--broker-socket", broker.socketPath(t), "--", "true"})
 	if err == nil {
 		t.Fatal("repository mode started for a repository outside the allowlist")
 	}
@@ -570,7 +580,7 @@ func TestRepositoryModeRefusesAMintTheBrokerRejects(t *testing.T) {
 	broker.mintStatus = http.StatusConflict
 	broker.mintMessage = "task-1 holds a token for acme/widget, not acme/gadget; a task takes one repository"
 
-	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-port", broker.port(t), "--", "true"})
+	err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "true"})
 	if err == nil {
 		t.Fatal("repository mode started after the broker refused to mint")
 	}
@@ -588,7 +598,7 @@ func TestRepositoryModeRefusesAnInstanceWithAMount(t *testing.T) {
 	fakeLimactl(t, mountJSON(t, dir, false))
 	broker := newFakeBroker(t, "acme/widget")
 
-	err := run([]string{"run", "--repository", "acme/widget", "--broker-port", broker.port(t), "--", "true"})
+	err := run([]string{"run", "--repository", "acme/widget", "--broker-socket", broker.socketPath(t), "--", "true"})
 	if !errors.Is(err, lima.ErrMountsNotApplied) {
 		t.Fatalf("repository mode ran against an instance with a mount: %v", err)
 	}
@@ -623,7 +633,7 @@ func TestRepositoryModeRefusesAFlagItWouldIgnore(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			args := append([]string{"run", "--repository", "acme/widget", "--broker-port", broker.port(t)}, c.args...)
+			args := append([]string{"run", "--repository", "acme/widget", "--broker-socket", broker.socketPath(t)}, c.args...)
 			args = append(args, "--", "true")
 			err := run(args)
 			if err == nil {
@@ -650,7 +660,7 @@ func TestRepositoryModeRefusesASecondRepository(t *testing.T) {
 	} {
 		t.Run(value.name, func(t *testing.T) {
 			args := append([]string{"run"}, value.args...)
-			args = append(args, "--broker-port", broker.port(t), "--", "true")
+			args = append(args, "--broker-socket", broker.socketPath(t), "--", "true")
 			err := run(args)
 			if err == nil {
 				t.Fatal("run accepted two repositories")
@@ -682,7 +692,7 @@ func TestRepositoryModeRefusesANameItCannotUse(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			args := append([]string{"run"}, c.args...)
-			args = append(args, "--broker-port", broker.port(t), "--", "true")
+			args = append(args, "--broker-socket", broker.socketPath(t), "--", "true")
 			err := run(args)
 			if err == nil {
 				t.Fatalf("run accepted %s", c.name)
@@ -695,12 +705,12 @@ func TestRepositoryModeRefusesANameItCannotUse(t *testing.T) {
 }
 
 func TestRunRefusesARepositoryFlagWithoutARepository(t *testing.T) {
-	// --task and --broker-port name things that only exist in repository mode.
+	// --task and --broker-socket name things that only exist in repository mode.
 	// Ignoring them would run a different run than the operator described.
 	fakeLimactl(t, "")
 	for _, args := range [][]string{
 		{"run", "--task", "task-1", "--", "true"},
-		{"run", "--broker-port", "3129", "--", "true"},
+		{"run", "--broker-socket", "/tmp/crew-broker.sock", "--", "true"},
 	} {
 		err := run(args)
 		if err == nil {

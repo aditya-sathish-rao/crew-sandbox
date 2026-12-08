@@ -105,7 +105,7 @@ func runInRepository(
 	f guestFlags,
 	repositories repositoryList,
 	task string,
-	brokerPort int,
+	brokerSocket string,
 	command []string,
 ) error {
 	// Each of these would otherwise be a quiet lie: a mount the operator believes is
@@ -131,15 +131,14 @@ func runInRepository(
 		return fmt.Errorf("run: --task %q must be 128 characters at most, start with a letter or digit, and use only A-Z, a-z, 0-9, '.', '_' and '-'; it may not contain '..', end in a dot, or end in '.lock'", task)
 	}
 	repo := repositories[0]
-	brokerURL := fmt.Sprintf("http://127.0.0.1:%d", brokerPort)
 
 	// Preflight before the guest starts: a run that cannot publish leaves the operator
 	// with nothing to review, so a broker that is down or a repository it will not
 	// mint for fails here rather than after the agent has done the work.
-	if err := requireRepository(ctx, brokerURL, repo); err != nil {
+	if err := requireRepository(ctx, brokerSocket, repo); err != nil {
 		return err
 	}
-	minted, err := broker.Mint(ctx, brokerURL, task, repo)
+	minted, err := broker.Mint(ctx, brokerSocket, task, repo)
 	if err != nil {
 		return fmt.Errorf("run: the broker would not mint a token for %s: %w", repo, err)
 	}
@@ -161,7 +160,7 @@ func runInRepository(
 		}
 		revokeCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		if revokeErr := broker.Revoke(revokeCtx, brokerURL, task); revokeErr != nil {
+		if revokeErr := broker.Revoke(revokeCtx, brokerSocket, task); revokeErr != nil {
 			fmt.Fprintf(os.Stderr, "crew-sandbox: the broker did not revoke the token for %s: %v\n", task, revokeErr)
 		}
 	}()
@@ -188,7 +187,7 @@ func runInRepository(
 	// The branch leaves even when the command failed: partial work is exactly what a
 	// reviewer discards, and holding it back would hide it. The command's own exit
 	// status still decides the run's.
-	pushErr := publishBranch(g, brokerURL, repo, task, work, minted.Token)
+	pushErr := publishBranch(g, brokerSocket, repo, task, work, minted.Token)
 	var exitErr *exec.ExitError
 	switch {
 	case errors.As(runErr, &exitErr):
@@ -207,12 +206,12 @@ func runInRepository(
 // will not mint for. The broker's health route names the allowlist it is enforcing,
 // which is the policy the operator actually started rather than one this tool reads
 // from disk.
-func requireRepository(ctx context.Context, brokerURL, repo string) error {
-	repos, err := broker.Repos(ctx, brokerURL)
+func requireRepository(ctx context.Context, brokerSocket, repo string) error {
+	repos, err := broker.Repos(ctx, brokerSocket)
 	if err != nil {
 		return fmt.Errorf(
-			"run: the token broker at %s is not answering: %w; start it with `crew-sandbox broker` and pass --broker-port if it listens elsewhere",
-			brokerURL, err,
+			"run: the token broker at %s is not answering: %w; start it with `crew-sandbox broker` and pass --broker-socket if it listens elsewhere",
+			brokerSocket, err,
 		)
 	}
 	for _, allowed := range repos {
@@ -279,7 +278,7 @@ func prepareClone(g lima.Guest, repo, task string) (string, error) {
 }
 
 // publishBranch pushes the task branch and tells the operator what to review.
-func publishBranch(g lima.Guest, brokerURL, repo, task, work, credential string) error {
+func publishBranch(g lima.Guest, brokerSocket, repo, task, work, credential string) error {
 	branch := "agent/" + task
 	out, err := guestShell(g, false, unpublishedScript, work, task)
 	if err != nil {
@@ -318,7 +317,7 @@ func publishBranch(g lima.Guest, brokerURL, repo, task, work, credential string)
 	// The push does not use the token that cloned: that one is an hour old at best, and a
 	// run can be longer than that. Each refresh hands back the credential it replaced, so
 	// the next replacement can present it.
-	credential, err = refreshCredential(g, brokerURL, task, repo, credential)
+	credential, err = refreshCredential(g, brokerSocket, task, repo, credential)
 	if err != nil {
 		return err
 	}
@@ -326,7 +325,7 @@ func publishBranch(g lima.Guest, brokerURL, repo, task, work, credential string)
 		// A refused push gets one more credential and exactly one more attempt: the token
 		// it just used was minted seconds before, so the refusal is about that credential,
 		// and the commits are on the guest's disk either way.
-		credential, err = refreshCredential(g, brokerURL, task, repo, credential)
+		credential, err = refreshCredential(g, brokerSocket, task, repo, credential)
 		if err != nil {
 			return err
 		}
@@ -343,10 +342,10 @@ func publishBranch(g lima.Guest, brokerURL, repo, task, work, credential string)
 // a longer run would otherwise reach the push with a credential GitHub has already
 // expired. It presents the token it is replacing, so the broker hands it a new one only
 // for this run's own credential, and revokes the superseded token in the same request.
-func refreshCredential(g lima.Guest, brokerURL, task, repo, supersedes string) (string, error) {
+func refreshCredential(g lima.Guest, brokerSocket, task, repo, supersedes string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	minted, err := broker.Replace(ctx, brokerURL, task, repo, supersedes)
+	minted, err := broker.Replace(ctx, brokerSocket, task, repo, supersedes)
 	if err != nil {
 		return "", fmt.Errorf("run: the broker could not issue a credential to publish %s with: %w", repo, err)
 	}

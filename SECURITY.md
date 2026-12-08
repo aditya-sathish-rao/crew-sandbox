@@ -28,12 +28,15 @@ credentials.
 - **A compromised agent process.** Once injected, the agent runs as the guest's
   `agent` user and will try to read credentials, reach the network, escalate to
   root, or reach the host.
-- **The operator's own mistakes.** A widened allowlist, a reopened broker port, a
-  workspace mounted writable. These are in scope because they are the realistic
-  way the boundary degrades.
+- **The operator's own mistakes.** A widened allowlist, a broker socket directory
+  that has drifted wide open, a workspace mounted writable. These are in scope
+  because they are the realistic way the boundary degrades.
+- **Another account on the host.** A process running as a different macOS account is
+  outside the guest but still on the machine. It is the caller 3.8 exists to refuse.
 
 Out of scope: a compromised host kernel or hypervisor, a malicious Lima release,
-and an attacker who already has the operator's host account.
+and an attacker who already has the operator's host account - which is why 3.8 says
+plainly what a process under that account can still do.
 
 ## 3. Trust boundaries and enforced invariants
 
@@ -55,6 +58,16 @@ passed**, and it is applied only when the VM is created. Lima fixes mounts at
 creation time, so asking for a workspace on an existing VM is refused rather than
 silently ignored — running the command without the workspace would be a quiet lie
 about what the guest can see.
+
+Which directories may be a workspace is an allowlist, not a denylist: the workspace
+must resolve to a path inside one of `CREW_WORKSPACE_ROOTS`. A home holds more
+credential-bearing directories than a denylist can enumerate — `~/.config` with
+`gh`'s credentials, `~/Library`, `~/.kube`, `~/.gnupg` — so the default is the code
+roots (`~/projects`, `~/firstmate/projects`, `~/.treehouse`), an unset variable takes
+those defaults, and an empty one allows nothing. Symlinks are resolved for the roots
+and for the workspace before the comparison. The denylist for `/`, the home
+directory, `~/.ssh`, `~/.aws` and Lima's store remains as an independent second
+check, so a root configured too widely still cannot expose a credential store.
 
 `crew-sandbox run --repository OWNER/NAME` is the same job with no mount at all, and
 it is the mode to prefer. The guest clones the repository onto its own disk, the agent
@@ -78,29 +91,61 @@ ip daddr $gw tcp dport 3128 accept
 ip daddr $gw tcp dport 3130 accept
 ```
 
-The broker's port 3129 is deliberately absent. The broker authenticates no caller,
-so while the port is open any crewmate could mint a GitHub token. It stays closed
-until per-task authentication exists. The guest's firewall configuration is
-root-owned and not writable by `agent`.
+The broker is not reachable from the guest, and since it moved off TCP it is not a
+port at all: it listens on a Unix domain socket under the operator's home (3.8). There
+is no host TCP listener for the firewall to admit or deny, and Lima forwards TCP only,
+so the guest has no route to it even if the ruleset were wrong. The guest's firewall
+configuration is root-owned and not writable by `agent`.
+
+`3129` no longer appears anywhere as a listener. The port the broker used to answer
+on is gone, not filtered.
 
 ### 3.4 The proxy is the only way out, and it names hosts
 
 The host-side proxy is a CONNECT proxy on 127.0.0.1:3128. It admits only the
 hostnames in the egress allowlist — `internal/allowlist/egress-allow.example` unless
-`--egress-allow` supplies one — and only on ports 443 and 80. Two properties make the
-allowlist mean what it says:
+`--egress-allow` supplies one — and only on ports 443 and 80. Four properties make the
+allowlist mean what it says, and bound what a client can hold while using it:
 
 - **Plain HTTP:** the guest's `Host` header is discarded and set from the
   destination, so a request cannot be retargeted to another site on the same CDN
   address.
 - **Addresses, not just names:** the proxy resolves an allowlisted name itself and
   refuses the tunnel or request if any answer is loopback, link-local (including the
-  cloud metadata address), private, CGNAT or multicast, then connects to the address
-  it checked rather than the name. A name that resolved somewhere harmless and is
-  re-pointed before the connect therefore cannot reach the host - the connect never
-  asks the resolver a second time. The model gateway's upstream is exempt on purpose:
+  cloud metadata address), private, CGNAT or multicast, then connects to one of the
+  addresses it checked rather than to the name. A name that resolved somewhere
+  harmless and is re-pointed before the connect therefore cannot reach the host - the
+  connect never asks the resolver a second time. The check is `net.BlockList` over
+  parsed addresses rather than a string prefix test, so every spelling of a blocked
+  destination is refused: the IPv4-mapped forms (`::ffff:127.0.0.1`, `::ffff:7f00:1`),
+  the fully written-out form (`0:0:0:0:0:0:0:1`), and the transition prefixes that
+  carry an IPv4 address inside them (NAT64's `64:ff9b::/96` and `64:ff9b:1::/48`,
+  6to4's `2002::/16`, Teredo's `2001::/32`). A string the address library cannot
+  parse is refused rather than admitted. The benchmarking range 198.18.0.0/15 is
+  refused too:
+  it is not a public destination and no allowlisted host resolves into it in a correct
+  setup, while policy routing or a VPN's fake-IP DNS plane can point it at something
+  real. The checked addresses are then tried in resolver order until one connects, so
+  an IPv6-first answer on a host with no IPv6 route falls back to the next checked
+  answer instead of failing the tunnel - every answer still has to pass the check
+  before any of them is tried. The model gateway's upstream is exempt on purpose:
   it is operator configuration, and a model server on the operator's own loopback is a
   legitimate upstream.
+- **Bounded per connection:** the guest is untrusted, so what it can hold is bounded
+  even when every destination it names is allowed. The egress listener receives a
+  client's request headers within 10 seconds of accepting the connection, and reads
+  the ClientHello within 10 seconds of writing `200 Connection Established`; an
+  established tunnel that moves no byte in either direction for 5 minutes is closed;
+  and at most 256 connections may be open on the egress listener at once, with the
+  rest refused as they are accepted. Each refusal is logged like every other decision
+  (`header-timeout no-request`, `handshake-timeout`, `idle-timeout`,
+  `connections 256 reached`). Without these, a guest could open a CONNECT tunnel and
+  send nothing, or open thousands, and hold host sockets and descriptors for as long
+  as it liked - and because the proxy is the guest's only way out, that is a denial of
+  service for every command in the VM. The three limits are flags
+  (`--handshake-timeout-ms`, `--idle-timeout-ms`, `--max-connections`) so an operator
+  can tune them and a test can exercise them; the values above are the shipped
+  defaults. The model gateway is bounded separately, below.
 - **TLS:** the proxy reads the ClientHello and refuses the tunnel unless the SNI
   name is exactly the name that was allowed. A CONNECT proxy cannot see inside
   TLS, so without this check an allowlisted CDN address would reach any site
@@ -179,6 +224,83 @@ Lima's default port forwarding publishes every guest listener on the host's
 ports and protocols. Without that, a listener started inside the guest would be
 reachable from the host as if it were a host service.
 
+### 3.8 The broker authenticates its caller, by account
+
+Reaching the broker is the credential: `POST /token` mints an installation token with
+`contents: write` on the allowlisted repositories. It used to answer on
+127.0.0.1:3129, where any process on the host could ask, and the guest's firewall was
+the whole control - which stops the VM and nothing on the host. A published repo and a
+`curl` were enough.
+
+The broker now listens on a Unix domain socket - `<config dir>/crew-sandbox/broker.sock`
+by default, `--socket` otherwise - inside a directory the broker itself sets to 0700,
+with the socket at 0600. Connecting to a Unix socket requires write permission on the
+socket and search permission on every directory in its path, so those two modes are a
+caller-uid check the kernel makes at connect, before the broker reads a byte: a process
+running under any other uid is refused with EACCES.
+
+Node core exposes no peer-credential API on macOS - no `getpeereid(2)` and no
+`SO_PEERCRED` binding - so the script cannot additionally ask an accepted connection
+which uid it came from. What it can do, and does, is refuse to start unless the
+directory it will listen in is owned by its own uid with no group or other bits set, and
+set both modes itself rather than inheriting them from the umask: a broker started under
+`umask 022` would otherwise create a socket every process on the machine could use. The
+kernel's connect-time check is the authentication; the startup check is what stops it
+from being made on a directory that has drifted.
+
+A shared secret in a 0600 file was the alternative and was not taken. A 0600 file is
+readable by every process running as that uid, so it adds nothing against a caller under
+another account - that caller cannot reach the socket at all - and nothing against a
+caller under the same uid, which reads the file as easily as the client does. The secret
+would be a second lock on a door only one key opens.
+
+**What a same-uid caller can still do: everything on this door.** Any process running as
+the account the broker runs under can connect, mint, and read the App key out of the
+vault, which is the larger prize. The boundary here is account-to-account, not
+process-to-process, and it is real only because the fleet runs as a different macOS
+account than the operator's. An agent that ran as the operator would be inside it.
+`root` is outside the model and can always connect.
+
+Everything a reader needs to check it, with the broker running:
+
+```console
+$ crew-sandbox broker --selftest
+selftest: verified=true iss=1 ttl=600s key=SHA256:...
+
+$ sock="$HOME/Library/Application Support/crew-sandbox/broker.sock"
+$ ls -ld "$(dirname "$sock")" "$sock"
+drwx------  ... crew-sandbox
+srw-------  ... broker.sock
+
+$ curl -sS --unix-socket "$sock" http://broker/health
+{"ok":true,"issued":0,"repos":["aditya-sathish-rao/crew-sandbox"]}
+
+$ curl -sS -m 2 http://127.0.0.1:3129/health
+curl: (7) Failed to connect to 127.0.0.1 port 3129: Couldn't connect to server
+```
+
+That last line is the whole fix in one command: curl's wording is its own "nothing
+answerable there" message, and the request it could not place is the one that used to
+mint a token. The refusal that matters is by uid. It needs no second account to
+observe, because the check is the directory's permission bits and removing the search
+bit produces the same EACCES:
+
+```console
+$ chmod 0000 "$(dirname "$sock")"
+$ node -e 'require("net").connect(process.argv[1]).on("error",(e)=>console.log(e.code,e.message))' "$sock"
+EACCES connect EACCES /Users/you/Library/Application Support/crew-sandbox/broker.sock
+$ chmod 0700 "$(dirname "$sock")"
+
+$ sudo -u <agent-account> node -e 'require("net").connect(process.argv[1]).on("error",(e)=>console.log(e.code,e.message))' "$sock"
+EACCES connect EACCES /Users/you/Library/Application Support/crew-sandbox/broker.sock
+```
+
+The `chmod 0000` pair shows the mechanism; the `sudo -u` line is the account half of the
+same assertion and needs a second account and root to become it. The unit tests assert
+what needs neither: the directory comes back 0700 and the socket 0600 even when handed a
+0755 directory, both are owned by the broker's uid, and a dial is refused once the
+directory's search bit is gone.
+
 ## 4. Verification
 
 The gates are phases in `verify/gates/check.sh`, each backed by a script in the same
@@ -189,7 +311,7 @@ binary, so the gates that run are the gates that were built.
 | --- | --- | --- |
 | 3.2 no host mount | `guest` | `/Users` absent; no 9p or virtiofs mount |
 | 3.3 default-deny egress | `guest` | arbitrary host, arbitrary resolver, and the host on any port but 3128 and 3130 all fail |
-| 3.3 broker port closed | `root` | the token broker is not reachable from the guest |
+| 3.3, 3.8 broker unreachable | `root` | the only host ports the guest may reach are the egress proxy and the model gateway; the broker has no TCP listener for it to reach |
 | 3.4 allowlist names hosts | `proxy` | allowlisted host answers; a host off the allowlist is refused over https and http; a spoofed `Host` cannot retarget a plain-HTTP request; a tunnel whose SNI names another host is refused; CONNECT is refused on port 80 |
 | 3.5 no credential in the guest | `model` | no environment value is the model key; the gateway token is not a model key; the gateway refuses a wrong token and a path outside the model route |
 | 3.6 reduced privilege | `guest`, `root` | sudo unavailable; ruleset not readable, not flushable, not writable; `agent` in no privileged group and in no sudoers rule |
@@ -199,14 +321,19 @@ binary, so the gates that run are the gates that were built.
 | 3.5 the push is the only exit | `broker` | the minted token clones over https, pushes `agent/<task>` with git, and the pushed ref points at the commit the clone made |
 | the fleet's tools resolve from the store | `toolchain` | `nix` resolves under `/nix/store`, and the store has no registration errors (a location check, not content integrity) |
 | all of the above, adversarially | `redteam` | seven scripted attacks — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted hooks — each blocked with the evidence printed |
+| Phase 0 the host is configured for it | `headless` | reads back, without changing anything: no idle sleep (machine and disks), restart after a power failure where the hardware exposes it (Apple Silicon does not expose `autorestart`, so the gate reports that line as not applicable), SSH serving with keys only (Remote Login on and the effective configuration free of password sign-in), who the login window signs in and whether FileVault would stop that session starting, that `/etc/kcpassword` is root-owned mode 0600 when automatic sign-in is on and absent when it is off, and that both user agents are loaded under their `org.nixos.*` labels |
 
-`check all` runs every phase in one process, because a boundary that holds in isolation
-can still fail in combination.
+`check all` runs every phase except `headless` in one process, because a boundary that
+holds in isolation can still fail in combination. `headless` is the one phase outside it:
+its subject is the host's own configuration rather than the guest, it needs no VM, and it
+is run once per host after `darwin-rebuild switch`.
 
 The gate is told the facts it cannot know — the fleet's tools, the model provider's base
-URL, the App ID, the allowlists — because none of them belongs to this repository. A
-phase whose input is missing fails with the reason instead of passing over an assertion
-it could not make.
+URL, the App ID, the allowlists — because none of them belongs to this repository. A phase
+whose input is missing fails with the reason instead of passing over an assertion it could
+not make. `headless` is told nothing: it reads the machine's own paths, because the
+settings it reports belong to `github:kunchenguid/headless` and a value passed to the gate
+would only restate the configuration instead of what the machine applied.
 
 `check redteam` is the adversarial half: a script in `verify/redteam/` that assumes the
 boundary is broken and goes looking for the way through. It reports `BLOCKED`, `ESCAPED`
@@ -215,10 +342,13 @@ or `SKIP` per attempt rather than pass/fail, and `--redteam-log FILE` keeps the 
 one was found.
 
 The proxy and broker each carry a `--selftest` that runs without a VM: eight
-ClientHello parser cases for the proxy, and the signing path for the broker. Those are
-what `nix flake check` runs, along with the unit tests (which include `node --check` on
+ClientHello parser cases, a table of blocked and allowed addresses, and the connect
+fallback order for the proxy, and the signing path for the broker. Those are what
+`nix flake check` runs, along with the unit tests (which include `node --check` on
 both scripts) and a prettier check; the gates above are not, because
-a Nix build has no VM and no network.
+a Nix build has no VM and no network. The proxy's limits are covered by the unit
+tests, which shorten them through those flags and assert that a silent tunnel is
+closed and that a connection over the cap is refused.
 
 ## 5. Failures found during development
 
@@ -232,10 +362,34 @@ host on these CDNs". Fixed by parsing the ClientHello and requiring the SNI to e
 the allowed name. A crafted handshake could also throw out of the socket handler and
 kill the proxy; the parse is now bounded and wrapped.
 
+**The address check only refused the spellings it was written for.** The SSRF guard
+was a hand-rolled prefix test over the address string. `::ffff:127.0.0.1` was
+refused, but `::ffff:7f00:1`, `0:0:0:0:0:0:0:1`, the NAT64 and 6to4 forms of
+loopback, and the RFC 2544 benchmarking range all passed it. Two of those were
+latent only because `getaddrinfo` normalizes and another check rejects colons, which
+is a fragile reason to trust a check. Fixed by replacing it with `net.BlockList`
+over parsed addresses, and by making the connection try every checked answer in
+order instead of only the first, so an IPv6-first answer on a host with no IPv6
+route no longer fails a tunnel a later answer would have carried.
+
+**A tunnel could be held open forever, and thousands at once.** The proxy wrote
+`200 Connection Established` before it read the ClientHello, and then waited with no
+deadline, so a guest could open a tunnel and send nothing and hold a host socket
+indefinitely; nothing capped how many connections it opened. Fixed with a handshake
+deadline, an idle timeout on established tunnels, and a connection cap, each logged
+when it refuses.
+
 **The broker port was open to the guest.** The firewall admitted 3129, and the
 broker authenticated no caller. Any crewmate could mint a GitHub token for any
-repository in the allowlist. Fixed by removing 3129 from the output chain; the port
-stays closed until per-task authentication exists.
+repository in the allowlist. Fixed by removing 3129 from the output chain.
+
+**The broker authenticated no caller, on the host either.** The firewall fix only ever
+defended the VM. Any process on the host could still `POST /token` to 127.0.0.1:3129 and
+be handed a `contents: write` token for an allowlisted repository, and a listener on the
+host's loopback is reachable from every account on the machine. Fixed by moving the
+broker to a Unix domain socket whose directory is 0700 and whose socket is 0600, so the
+kernel refuses another account at connect (3.8). Per-task authorization is a separate
+decision and is still not made.
 
 **Gate scripts were staged in an agent-writable directory.** The gate copied its
 scripts to `/tmp` and ran them as root. A crewmate could pre-create the path. It
@@ -262,13 +416,25 @@ on tmpfs and treating a failed copy as a named tampering failure.
   daemon a key without a human: every unattended `av inject` read was recorded as
   `Manual`, while only a tool-specific Authorization Gate answered `Auto`. So the
   services start at login and stop when the last user logs out, and a Mac that reboots
-  unattended has no egress proxy until someone logs in. Running them as root daemons
-  would need a vault policy that approves an exact signed executable without a human —
-  a decision this repository does not make for the operator.
-- **Phase 0 is not implemented here.** The plan's headless-host phase — never sleep,
-  restart after a power cut, autologin — is host configuration this repository does
-  not write. Until the operator's host configuration sets those, Phase 0's own gate
-  (cut the power, come back) cannot be attempted.
+  unattended has no egress proxy until someone logs in - unless automatic sign-in brings
+  a session up, which `github:kunchenguid/headless` configures and the next bullet
+  describes. Running them as root daemons would need a vault policy that approves an
+  exact signed executable without a human - a decision this repository does not make for
+  the operator.
+- **Phase 0's machine settings are another flake's, and its power-cut gate is still
+  manual.** Never sleep, start after a power loss, key-only SSH and automatic sign-in
+  belong to `github:kunchenguid/headless`: the skill for the one-off admin and key steps,
+  and `darwinModules.headless`, pinned by commit, for steady state. A consumer adds it
+  as a flake input and imports the module, and must not let this repository manage the
+  same settings - two owners for one setting means whichever `darwin-rebuild` ran last
+  wins. This repository's module therefore defines no `power.*` option and no
+  `system.defaults.loginwindow.autoLoginUser`, and `checks.darwin` asserts it writes
+  neither. Automatic sign-in needs FileVault off, so a machine that holds personal data
+  prefers the boot-time-service route with a manual unlock; choosing between the two is
+  the operator's decision, and no policy change here makes it. `crew-sandbox check
+  headless` reports what the machine is actually set to, including those settings and the
+  two services; it sets nothing and does not prove the machine survives a power cut,
+  which stays a step someone runs by hand.
 - **Phase 4's fleet is the consumer's.** The guest module installs no tools and sets
   no git identity. A consumer supplies herdr, firstmate and the rest through
   `extraPackages`, and `crew-sandbox check toolchain --expected-tools …` asserts only
@@ -293,9 +459,13 @@ on tmpfs and treating a failed copy as a named tampering failure.
   permitted outer SNI; the handshake is now refused rather than admitted.
 - **The workspace mount is a real widening.** A writable mount lets the guest modify
   host files. It is read-only by default for that reason. Repository mode exists because
-  a mount is not the only way to get work out, and review — not the mount — is what keeps
+  a mount is not the only way to get work out, and review - not the mount - is what keeps
   agent code off this machine.
-- **No per-task authentication on the broker.** Until it exists, the broker is an
-  operator tool on host loopback and its port stays closed to the guest.
+- **The broker's authentication is account-deep, not per task.** The socket refuses a
+  caller under another account; every process of the broker's own account can still
+  mint, which is what the account boundary is worth. A mint is labelled with a task id
+  but not authorized by one: any caller that can reach the socket may name any task and
+  any allowlisted repository. Per-task authorization, and isolating one task's token
+  from another's in a shared guest, are separate decisions not made here.
 - **The host is trusted.** A compromised host kernel, hypervisor or Lima release is
   outside the model. So is an attacker who already has the operator's account.
