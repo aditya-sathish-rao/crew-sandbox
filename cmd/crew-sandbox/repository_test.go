@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -394,6 +395,103 @@ func TestRepositoryModeHandsTheTokenToTheGuestAndTakesItBack(t *testing.T) {
 	if !revoked {
 		t.Fatalf("the run never revoked its token; the broker saw %+v", broker.seen())
 	}
+}
+
+// TestRepositoryRunTearsDownOnAHangup covers the exit a long run actually takes: a
+// terminal tab closes or an ssh session drops, and the process gets SIGHUP. The teardown
+// is not best effort - it takes the guest's copy out and revokes the token - so a hangup
+// has to run it the way Ctrl-C does instead of dying on the signal's default disposition.
+func TestRepositoryRunTearsDownOnAHangup(t *testing.T) {
+	env := newRepositoryRunEnv(t, "")
+	broker := newFakeBroker(t, "acme/widget")
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRepositoryRunThatBlocksInTheGuest$")
+	cmd.Env = append(os.Environ(),
+		"FM_HANGUP_HELPER=1",
+		"FM_HANGUP_SOCKET="+broker.socketPath(t),
+	)
+	// The child's output goes to a file rather than a pipe: os/exec Wait does not return
+	// while a pipe a grandchild inherited is still open, and the guest command under test
+	// is exactly such a grandchild.
+	logPath := filepath.Join(t.TempDir(), "run.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	output := func() string {
+		body, _ := os.ReadFile(logPath)
+		return string(body)
+	}
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	finished := false
+	t.Cleanup(func() {
+		if !finished {
+			_ = cmd.Process.Kill()
+		}
+	})
+
+	// The guest command is running - its argv is in the limactl log - when the hangup
+	// arrives, so the signal lands on the run rather than on its startup.
+	waitForFileContents(t, env.limactlLog, "sleep 30", output)
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatalf("the run was already gone before the hangup: %v\n%s", err, output())
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+		finished = true
+	case <-time.After(20 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+		finished = true
+		t.Fatalf("the run did not stop after a hangup\n%s", output())
+	}
+
+	// Both halves of the teardown: the guest gave the token up, and the broker revoked it.
+	if _, err := os.Stat(filepath.Join(env.home, ".crew", "task-1")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the credential directory outlived a hangup: %v\n%s", err, output())
+	}
+	for _, request := range broker.seen() {
+		if request.Method == http.MethodDelete && request.Path == "/token/task-1" {
+			return
+		}
+	}
+	t.Fatalf("the run never revoked its token after a hangup; the broker saw %+v\n%s", broker.seen(), output())
+}
+
+// TestRepositoryRunThatBlocksInTheGuest is the child half of
+// TestRepositoryRunTearsDownOnAHangup: it runs the real CLI, so the signal arrives at a
+// real process rather than at a context the test cancelled itself.
+func TestRepositoryRunThatBlocksInTheGuest(t *testing.T) {
+	if os.Getenv("FM_HANGUP_HELPER") != "1" {
+		t.Skip("the hangup test runs this in a child process")
+	}
+	_ = run([]string{
+		"run", "--repository", "acme/widget", "--task", "task-1",
+		"--broker-socket", os.Getenv("FM_HANGUP_SOCKET"),
+		"--", "sleep", "30",
+	})
+}
+
+// waitForFileContents waits until path contains substr, so a test can act at a point in
+// another process's run rather than racing it.
+func waitForFileContents(t *testing.T, path, substr string, output func() string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if body, err := os.ReadFile(path); err == nil && strings.Contains(string(body), substr) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%s never contained %q\n%s", path, substr, output())
 }
 
 func TestPublishReplacesTheTokenTheCloneSpent(t *testing.T) {

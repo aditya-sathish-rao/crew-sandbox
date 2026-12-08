@@ -195,7 +195,7 @@ else. Destroying and recreating the VM writes a new one; `up` on an existing VM 
 not rotate it.
 
 Repository mode's GitHub tokens get the same treatment with one more step: `run
---repository` mints one host-side over the broker's loopback route, hands it into the
+--repository` mints one host-side over the broker's Unix socket (3.8), hands it into the
 guest for the length of that run only - a `0600` file that the guest's git credential
 helper reads, never an argv - and takes it back out before revoking it. The guest never
 reaches the broker, so its port stays closed. Installation tokens live one hour, so the
@@ -207,7 +207,11 @@ request that presents the token it holds: the publish refreshes its own credenti
 a second run of the same task is refused instead of taking a live run's token. `--task`
 names a work area, not a lock a second run can quietly take over. A revoke that GitHub
 does not confirm leaves the superseded token in the broker's table, so `crew-sandbox down`
-sweeps it too instead of leaving it live until it expires. Each token lives one hour.
+sweeps it too instead of leaving it live until it expires. A held entry is not kept past
+its credential: once a task's token has reached the `expires_at` GitHub returned, the
+broker treats the entry as absent, so an expired credential cannot keep a task id
+blocked, and `crew-sandbox down` is how an operator clears a held token that has not
+expired. Each token lives one hour.
 
 ### 3.6 Privilege is reduced by construction
 

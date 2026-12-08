@@ -128,7 +128,10 @@ repository and the work leaves as a single branch, so a second `--repository` is
 rather than quietly dropped. A task is also one run at a time: the broker replaces the
 token it holds for a task only when the request presents that exact token, and refuses a
 mint that does not, so starting a second run of a live task id is refused while the run
-that owns it can still publish.
+that owns it can still publish. A held token lapses with the hour GitHub gives it: once
+it has expired the broker treats the entry as gone, so a dead credential never blocks a
+task id, and `crew-sandbox down` clears a held token that is still live when no run is
+using it.
 
 Repository mode needs a guest created from the current `lima.yaml`, because that is what
 installs `git` and the guest-wide identity a commit needs. A guest that already carries a

@@ -180,7 +180,10 @@ func run(args []string) error {
 	}
 	command, rest := args[0], args[1:]
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// SIGHUP is in the list because it is how a terminal tab closing or a lost ssh
+	// session ends a long run. Without it the process dies on the default disposition,
+	// which skips the deferred forget-and-revoke a repository-mode run depends on.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
 	switch command {

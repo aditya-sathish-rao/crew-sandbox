@@ -149,9 +149,10 @@ func runInRepository(
 	}
 	started := false
 	// The token is the guest's for the length of this run only, so taking it back is
-	// not a best-effort cleanup: it runs on every path out, including a Ctrl-C in the
-	// middle of the command. The guest gives its copy up first; the revoke is what
-	// makes the token unusable, and it runs even when the guest will not cooperate.
+	// not a best-effort cleanup: it runs on every path out, including a Ctrl-C or a
+	// hangup in the middle of the command. The guest gives its copy up first; the revoke
+	// is what makes the token unusable, and it runs even when the guest will not
+	// cooperate.
 	defer func() {
 		if started {
 			if _, forgetErr := g.Run([]string{"bash", "-c", forgetScript, "crew-sandbox", task}, ""); forgetErr != nil {
