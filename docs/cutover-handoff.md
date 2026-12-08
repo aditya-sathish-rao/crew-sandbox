@@ -70,7 +70,7 @@ Do not rebuild any of this. It exists, is tested, and is tagged.
 | `checks.selftest` | Both `--selftest` runs + guest config evaluation |
 | `checks.darwin` | Host module evaluation |
 | `checks.examples` | The example consumer, evaluated |
-| `checks.formatting` | prettier on the two `.mjs` files |
+| `checks.formatting` | prettier on every `.mjs` in the tree |
 
 **The template to copy** is `~/projects/crew-sandbox/examples/consumer/`:
 

@@ -29,6 +29,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 
 const env = process.env;
@@ -397,10 +398,14 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const fatalCapMs = 3000;
 let dying = false;
 
-const die = async (reason) => {
+// die is the only way out of this process. trigger names what killed it, so a broker
+// that disappears from the log has an explanation, and code is the status the parent
+// sees.
+const die = async (trigger, reason, code) => {
   try {
     console.error(
-      `crew-broker: unhandled rejection, revoking and exiting: ${reason?.stack ?? reason}`,
+      `crew-broker: ${trigger}, revoking and exiting` +
+        (reason === undefined ? "" : `: ${reason?.stack ?? reason}`),
     );
     let capped = false;
     const cap = sleep(fatalCapMs).then(() => {
@@ -424,17 +429,42 @@ const die = async (reason) => {
       `crew-broker: revoke before exit failed: ${error?.stack ?? error}`,
     );
   } finally {
-    process.exit(1);
+    process.exit(code);
   }
 };
 
-process.on("unhandledRejection", (reason) => {
-  // One sweep, one exit. A second rejection while the first is revoking must not
-  // start a second sweep or, worse, leave the process alive.
+const shutdown = (trigger, reason, code) => {
+  // One sweep, one exit. A second failure while the first is revoking must not start
+  // a second sweep or, worse, leave the process alive.
   if (dying) return;
   dying = true;
-  void die(reason).catch(() => process.exit(1));
-});
+  void die(trigger, reason, code);
+};
+
+process.on("unhandledRejection", (reason) =>
+  shutdown("unhandled rejection", reason, 1),
+);
+
+// The polite signals are the common deaths, not the exotic one: `crew-sandbox run`
+// sends SIGTERM to this process when the operator cancels, and launchd sends it when
+// the service stops or restarts. Node's default handling for both is to exit
+// immediately, which strands every token in the map for up to an hour, so they take
+// the same sweep the fatal path takes.
+//
+// The status is 128+signal, what a shell reports for a process that died from that
+// signal, and never zero: a parent that asked the broker to stop still has to see
+// that the stop happened. `once` rather than `on` is deliberate - a second signal
+// falls through to Node's default and ends the process at once, which is what an
+// operator pressing Ctrl-C twice is asking for.
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.once(signal, () =>
+    shutdown(
+      `${signal} received`,
+      undefined,
+      128 + os.constants.signals[signal],
+    ),
+  );
+}
 
 // Every route above guards its own network calls and its own parsing, so the handler
 // is expected to reject only on the remaining surprise - a write to a socket the

@@ -87,7 +87,7 @@ what must not.
 The flake exposes `packages.default` (the CLI), `checks.unit` (the Go unit tests),
 `checks.selftest` (both `--selftest` runs plus the guest configuration, evaluated),
 `checks.darwin` (the host module, evaluated), `checks.examples` (the example consumer,
-evaluated), `checks.formatting` (prettier on the two `.mjs` files),
+evaluated), `checks.formatting` (prettier on every `.mjs` in the tree),
 `homeManagerModules.default` (the guest configuration),
 `darwinModules.default` (the host configuration), and `devShells.default`/`formatter`.
 
@@ -219,7 +219,7 @@ $ nix develop             # git, go, jq, lima, nixfmt, nodejs, prettier
 $ nix build               # builds the CLI
 $ nix flake check         # unit tests, selftests, prettier, guest config
 $ nix fmt                 # format the Nix sources
-$ prettier --check internal/*/*.mjs  # the two ported scripts
+$ prettier --check $(find internal -name '*.mjs')  # every script and fixture
 $ shellcheck verify/*/*.sh  # lint the gates and the red-team script
 ```
 
@@ -417,9 +417,10 @@ pass over an assertion it could not make.
 
 Nothing above is part of `nix flake check`. A Nix build has no VM and no network, so the
 gates only run from `crew-sandbox check`. What `nix flake check` covers is what a build
-can prove: the vault chain, the mount rendering, every embedded script parsing —
-including both `.mjs` files with `node --check` — a prettier check on those two files,
-an evaluation of the guest configuration, and the proxy's and broker's own `--selftest`:
+can prove: the vault chain, the mount rendering, every embedded script parsing -
+including both ported `.mjs` files with `node --check` - a prettier check on every
+`.mjs` in the tree, an evaluation of the guest configuration, and the proxy's and
+broker's own `--selftest`:
 
 ```console
 $ crew-sandbox proxy --selftest    # 8 ClientHello parser cases

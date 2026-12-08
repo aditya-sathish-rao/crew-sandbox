@@ -399,6 +399,12 @@ func guestPIDFile(token string) string {
 // its now-closed stdout - `sleep 600` is the example - therefore survived Ctrl-C and
 // kept running in the guest until it finished on its own.
 //
+// `set -m` does a second job here: job control is what keeps the command's stdin
+// attached. POSIX assigns /dev/null as the stdin of an asynchronous list when job
+// control is off, so without that line `run -- cat` would read EOF instead of what the
+// operator types. It looks removable - the process group is the visible reason - so
+// TestRunIODeliversStdinToTheGuestCommand holds it in place.
+//
 // The script has to work with stdout already gone, so it writes nothing but the
 // pidfile. It reports the command's own status, so `run` keeps returning it, and it
 // removes the record when the command finishes so a later run cannot inherit it.

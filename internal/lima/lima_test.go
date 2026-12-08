@@ -260,18 +260,46 @@ func TestRunKeepsExitStatusReachable(t *testing.T) {
 func TestRunIOStreamsTheStreamsSeparately(t *testing.T) {
 	// Buffered capture folded stderr into the returned error and dropped it on
 	// success. Running a command in the guest is an interactive path: stdout and
-	// stderr have to arrive as they are produced, on their own streams.
-	g := Guest{Name: "crew-test", Limactl: fakeShell(t, "out", "err", 0)}
+	// stderr have to arrive as they are produced, on their own streams, and the
+	// command's own status has to survive the run wrapper. The fake runs the wrapper
+	// for real here, so what is asserted is the wrapper's behaviour and not the
+	// fake's.
+	binary, _ := fakeShellLimactl(t, false)
+	g := Guest{Name: "crew-test", Limactl: binary}
 	var stdout, stderr bytes.Buffer
-	err := g.RunIO(context.Background(), []string{"true"}, "", strings.NewReader(""), &stdout, &stderr)
+	command := []string{"sh", "-c", "echo out; echo err >&2; exit 7"}
+	err := g.RunIO(context.Background(), command, "", strings.NewReader(""), &stdout, &stderr)
+
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("RunIO = %v, want the command's exit status", err)
+	}
+	if got := exitErr.ExitCode(); got != 7 {
+		t.Errorf("exit code = %d, want 7", got)
+	}
+	if got := stdout.String(); got != "out\n" {
+		t.Errorf("stdout = %q, want %q", got, "out\n")
+	}
+	if got := stderr.String(); got != "err\n" {
+		t.Errorf("stderr = %q, want %q (stderr belongs to the command, not the wrapper)", got, "err\n")
+	}
+}
+
+func TestRunIODeliversStdinToTheGuestCommand(t *testing.T) {
+	// The wrapper starts the command as an asynchronous list, and POSIX assigns
+	// /dev/null as an async list's stdin when job control is off. `set -m` is the only
+	// reason `run -- cat` still reads what the operator types, and it looks like
+	// redundant setup next to the process group it also buys, so deleting it would
+	// silently turn every run's stdin into EOF. This is the test that stops that.
+	binary, _ := fakeShellLimactl(t, false)
+	g := Guest{Name: "crew-test", Limactl: binary}
+	var stdout, stderr bytes.Buffer
+	err := g.RunIO(context.Background(), []string{"sh", "-c", "cat"}, "", strings.NewReader("hello\n"), &stdout, &stderr)
 	if err != nil {
-		t.Fatalf("RunIO: %v", err)
+		t.Fatalf("RunIO: %v\n%s", err, stderr.String())
 	}
-	if strings.TrimSpace(stdout.String()) != "out" {
-		t.Errorf("stdout = %q, want out", stdout.String())
-	}
-	if strings.TrimSpace(stderr.String()) != "err" {
-		t.Errorf("stderr = %q, want err (stderr must survive a successful command)", stderr.String())
+	if got := stdout.String(); got != "hello\n" {
+		t.Fatalf("stdin did not reach the guest command: stdout = %q, want %q", got, "hello\n")
 	}
 }
 
