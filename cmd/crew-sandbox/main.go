@@ -2,10 +2,12 @@
 // entry point, so the VM is only ever created from the embedded definition and
 // every gate runs the same way.
 //
-// The contract is deliberately tool-agnostic: `crew-sandbox run --workspace DIR
-// -- COMMAND` starts the guest if needed, runs COMMAND inside it, and returns its
-// exit status. No orchestrator is named here; anything that runs commands adapts
-// to this contract in examples/.
+// The contract is deliberately tool-agnostic: `crew-sandbox run --repository
+// OWNER/NAME -- COMMAND` starts the guest if needed, clones the repository inside it,
+// runs COMMAND in that clone and publishes what the agent committed as a branch;
+// `--workspace DIR` runs COMMAND against a host directory instead. Either way the
+// command's exit status is the one returned. No orchestrator is named here; anything
+// that runs commands adapts to this contract in examples/.
 package main
 
 import (

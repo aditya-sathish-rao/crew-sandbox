@@ -8,7 +8,7 @@ task, revoking the superseded one in the same request so live credentials never
 accumulate. A superseded token whose revoke does not confirm stays in the broker's table,
 so `/revoke-all` sweeps it too. It replaces only when the request presents that exact
 token, so a second run of the same task cannot take a live one's credential. A mint for a
-different repository than the one the task already holds is refused. A held entry whose
+different repository than the one a live task holds is refused. A held entry whose
 token has passed the `expires_at` GitHub returned is treated as absent, so an expired
 credential cannot block a task id; `/revoke-all` - what `crew-sandbox down` calls - is how
 an operator clears a held entry that has not expired.

@@ -48,8 +48,8 @@ const workdirScript = `cd "$1" && shift && exec "$@"`
 
 // asAgent wraps argv so the guest runs it as AgentUser instead of as the Lima user.
 //
-// It is unexported on purpose: Run and RunIO wrap unconditionally, so there is no
-// way for a caller to run a guest command as the administration account by
+// It is unexported on purpose: Run, RunInput and RunIO wrap unconditionally, so there
+// is no way for a caller to run a guest command as the administration account by
 // forgetting a wrapper. That is the difference between a boundary and a convention.
 //
 // `sudo -n` fails closed: if the guest ever stopped permitting it, the command
@@ -642,16 +642,16 @@ func attachScript(argv []string, workdir string) string {
 
 // Attach opens an interactive session in the guest as the unprivileged AgentUser.
 //
-// This is the only way to reach the guest's own terminal: Run and RunIO force
-// --tty=false because they are for commands whose output is data, so neither can
+// This is the only way to reach the guest's own terminal: Run, RunInput and RunIO
+// force --tty=false because they are for commands whose output is data, so none can
 // carry a full-screen program. Attach goes to ssh directly, with -tt to allocate a
 // pty, and lands in a login shell as AgentUser.
 //
 // The ssh login itself is the Lima user, because that is the account Lima installs
 // the instance key for; the session becomes AgentUser through the same sudo wrapper
-// Run and RunIO use. Attaching as the administration account would put the operator
-// one `sudo` from root for no benefit, and would make the boundary depend on which
-// command the operator happened to run.
+// Run, RunInput and RunIO use. Attaching as the administration account would put the
+// operator one `sudo` from root for no benefit, and would make the boundary depend on
+// which command the operator happened to run.
 //
 // argv is optional. With none, the operator gets a shell; with some, the shell runs
 // them, which is how `attach -- herdr` reaches a full-screen program in the guest.

@@ -199,20 +199,19 @@ Repository mode's GitHub tokens get the same treatment with one more step: `run
 guest for the length of that run only - a `0600` file that the guest's git credential
 helper reads, never an argv - and takes it back out before revoking it. The guest never
 reaches the broker, whose only transport is the host's Unix socket and which has no TCP
-listener at all. Installation tokens live one hour, so the
-token minted for the clone is not what publishes: immediately before the push the CLI
-asks the broker to replace it with a fresh one for the same task and repository, and a
-push that is still refused is retried once with another fresh token. The broker mints the
-replacement first and then revokes the superseded token, in one request, and only for a
-request that presents the token it holds: the publish refreshes its own credential, while
-a second run of the same task is refused instead of taking a live run's token. `--task`
-names a work area, not a lock a second run can quietly take over. A revoke that GitHub
-does not confirm leaves the superseded token in the broker's table, so `crew-sandbox down`
-sweeps it too instead of leaving it live until it expires. A held entry is not kept past
-its credential: once a task's token has reached the `expires_at` GitHub returned, the
-broker treats the entry as absent, so an expired credential cannot keep a task id
-blocked, and `crew-sandbox down` is how an operator clears a held token that has not
-expired. Each token lives one hour.
+listener at all. Installation tokens live one hour, so the token minted for the clone is
+not what publishes: immediately before the push the CLI asks the broker to replace it
+with a fresh one for the same task and repository, and a push that is still refused is
+retried once with another fresh token. The broker mints the replacement first and then
+revokes the superseded token, in one request, and only for a request that presents the
+token it holds: the publish refreshes its own credential, while a second run of the same
+task is refused instead of taking a live run's token. `--task` names a work area, not a
+lock a second run can quietly take over. A revoke that GitHub does not confirm leaves the
+superseded token in the broker's table, so `crew-sandbox down` sweeps it too instead of
+leaving it live until it expires. A held entry is not kept past its credential: once a
+task's token has reached the `expires_at` GitHub returned, the broker treats the entry as
+absent, so an expired credential cannot keep a task id blocked, and `crew-sandbox down`
+is how an operator clears a held token that has not expired. Each token lives one hour.
 
 ### 3.6 Privilege is reduced by construction
 

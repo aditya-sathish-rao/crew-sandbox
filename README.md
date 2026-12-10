@@ -267,6 +267,10 @@ cleanup with: a command that daemonises itself out of the recorded process group
 host process killed with SIGKILL. Both leave the guest-side command running until it
 finishes; `crew-sandbox down` ends it immediately.
 
+A closed terminal or a dropped ssh session arrives as SIGHUP, which `run` handles the
+same way. A repository-mode run also takes the task's token back out of the guest and
+revokes it on that path, as it does on every other way out.
+
 ### Attaching to the guest
 
 `run` forces `--tty=false`, because its output is data an orchestrator reads. That makes

@@ -101,7 +101,8 @@ says why. The proxy does the opposite: it prints one line and runs on without a 
 still serving egress. A daemon that loses the key at boot therefore produces the worst pair: a
 boundary that reports healthy while the model is off.
 
-`internal/broker/broker.mjs:22-27` · `internal/proxy/proxy.mjs:47,235` ·
+`internal/broker/broker.mjs` (the startup `GITHUB_APP_PRIVATE_KEY` check) ·
+`internal/proxy/proxy.mjs:47,235` ·
 `cmd/crew-sandbox/main.go` (`cmdProxy`)
 
 ### 2. Revocation is custody of a process, not of a host

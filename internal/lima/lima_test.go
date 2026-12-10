@@ -278,7 +278,7 @@ func TestMountOverrideEscapesBackslash(t *testing.T) {
 }
 
 // fakeShell writes a limactl that answers `shell` with the given streams and exit
-// status, so the Run and RunIO paths can be tested without a VM.
+// status, so the Run, RunInput and RunIO paths can be tested without a VM.
 func fakeShell(t *testing.T, stdout, stderr string, code int) string {
 	t.Helper()
 	dir := t.TempDir()
