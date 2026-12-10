@@ -194,6 +194,12 @@ func fakeGit(t *testing.T) string {
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> "$FM_FAKE_GIT_LOG"
 case " $* " in
+  *" clone "*)
+    # Real git creates the clone directory; the run then starts the command in it, so
+    # the fake has to leave the same directory behind.
+    eval "target=\${$#}"
+    mkdir -p "$target"
+    ;;
   *" symbolic-ref "*) printf 'refs/heads/agent/%s\n' "${2##*/}" ;;
   *" switch "*" --create "*) : > "$FM_FAKE_GIT_LOG.created" ;;
   *" rev-parse "*" refs/remotes/"*) exit 1 ;;
@@ -280,7 +286,9 @@ func TestRepositoryModeClonesAndPushesWithoutAHostMount(t *testing.T) {
 	env := newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
 
-	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "true"}); err != nil {
+	// The command records where it started: the clone, not the guest's home and not a
+	// host directory.
+	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "sh", "-c", `pwd -P > "$HOME/cwd"`}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 
@@ -291,8 +299,16 @@ func TestRepositoryModeClonesAndPushesWithoutAHostMount(t *testing.T) {
 	if strings.Contains(string(mounts), "mounts +=") {
 		t.Fatalf("repository mode asked limactl for a mount:\n%s", mounts)
 	}
-	if !strings.Contains(string(mounts), "--workdir "+filepath.Join(env.home, "work", "task-1")) {
-		t.Fatalf("the command did not run in the guest's clone:\n%s", mounts)
+	cwd, err := os.ReadFile(filepath.Join(env.home, "cwd"))
+	if err != nil {
+		t.Fatalf("the command never ran: %v", err)
+	}
+	work, err := filepath.EvalSymlinks(filepath.Join(env.home, "work", "task-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(cwd)) != work {
+		t.Fatalf("the command ran in %q, want the guest's clone at %q", strings.TrimSpace(string(cwd)), work)
 	}
 
 	git := env.gitArgv(t)

@@ -42,6 +42,10 @@ const AgentUser = "agent"
 // agentWrap is the sudo invocation that drops from the Lima user to AgentUser.
 const agentWrap = "sudo"
 
+// workdirScript enters $1 and runs the rest of the argv from there. It runs after the
+// privilege drop, so the agent's own directories are reachable.
+const workdirScript = `cd "$1" && shift && exec "$@"`
+
 // asAgent wraps argv so the guest runs it as AgentUser instead of as the Lima user.
 //
 // It is unexported on purpose: Run and RunIO wrap unconditionally, so there is no
@@ -52,7 +56,17 @@ const agentWrap = "sudo"
 // fails rather than silently running as the administration account. `-H` points
 // HOME at the agent's home, so tool configuration and caches are the agent's
 // rather than the admin account's.
-func asAgent(argv []string) []string {
+//
+// A workdir is entered inside the wrapper, not by limactl's --workdir. limactl
+// applies its --workdir to the ssh session, which is the Lima user, before this
+// wrapper runs; /home/agent is 0750 agent:agent, so the session cannot traverse into
+// the agent's work area and the cd fails before the command ever starts. `cd ... &&
+// exec` runs as AgentUser and replaces the wrapper shell, so the command keeps its
+// argv, its signals and its exit status.
+func asAgent(argv []string, workdir string) []string {
+	if workdir != "" {
+		argv = append([]string{"bash", "-c", workdirScript, "crew-sandbox-workdir", workdir}, argv...)
+	}
 	wrapped := make([]string, 0, len(argv)+6)
 	wrapped = append(wrapped, agentWrap, "-n", "-u", AgentUser, "-H", "--")
 	return append(wrapped, argv...)
@@ -342,15 +356,10 @@ func (g Guest) Destroy() error {
 	return err
 }
 
-// shellArgs is the limactl argv that runs argv in the guest. Run and RunIO both go
-// through it so the two paths cannot drift apart.
-func (g Guest) shellArgs(argv []string, workdir string) []string {
-	args := []string{"shell", "--tty=false", g.Name}
-	if workdir != "" {
-		args = append(args, "--workdir", workdir)
-	}
-	args = append(args, "--")
-	return append(args, argv...)
+// shellArgs is the limactl argv that runs argv in the guest. Run, RunInput and RunIO
+// all go through it so the paths cannot drift apart.
+func (g Guest) shellArgs(argv []string) []string {
+	return append([]string{"shell", "--tty=false", g.Name, "--"}, argv...)
 }
 
 // Run executes a command in the guest as the unprivileged `agent` account and
@@ -368,7 +377,7 @@ func (g Guest) Run(argv []string, workdir string) (string, error) {
 	if len(argv) == 0 {
 		return "", errors.New("no command given")
 	}
-	return g.run(g.shellArgs(asAgent(argv), workdir)...)
+	return g.run(g.shellArgs(asAgent(argv, workdir))...)
 }
 
 // RunInput runs argv in the guest as the unprivileged `agent` account with input
@@ -382,7 +391,7 @@ func (g Guest) RunInput(argv []string, workdir, input string) (string, error) {
 	if len(argv) == 0 {
 		return "", errors.New("no command given")
 	}
-	return g.runWith(g.shellArgs(asAgent(argv), workdir), input)
+	return g.runWith(g.shellArgs(asAgent(argv, workdir)), input)
 }
 
 // runToken names one run. It has to be unguessable enough that another process in
@@ -486,7 +495,7 @@ func (g Guest) endRun(pidfile string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), endRunTimeout)
 	defer cancel()
 	argv := []string{"bash", "-c", endRunScript, "crew-sandbox-run-end", pidfile}
-	cmd := exec.CommandContext(ctx, g.binary(), g.shellArgs(asAgent(argv), "")...)
+	cmd := exec.CommandContext(ctx, g.binary(), g.shellArgs(asAgent(argv, ""))...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -520,7 +529,7 @@ func (g Guest) RunIO(ctx context.Context, argv []string, workdir string, stdin i
 	pidfile := guestPIDFile(token)
 	guest := append([]string{"bash", "-c", runWrapper, "crew-sandbox-run", pidfile}, argv...)
 
-	cmd := exec.CommandContext(ctx, g.binary(), g.shellArgs(asAgent(guest), workdir)...)
+	cmd := exec.CommandContext(ctx, g.binary(), g.shellArgs(asAgent(guest, workdir))...)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
@@ -656,7 +665,7 @@ func (g Guest) Attach(ctx context.Context, argv []string, workdir string, stdin 
 		return fmt.Errorf("attach: %s: %w; start the guest first", config, err)
 	}
 
-	remote := shellJoin(asAgent([]string{"bash", "-c", attachScript(argv, workdir)}))
+	remote := shellJoin(asAgent([]string{"bash", "-c", attachScript(argv, workdir)}, ""))
 	args := []string{
 		"-F", config,
 		// -tt, not -t: -t only asks for a pty when the local side has one, and the
