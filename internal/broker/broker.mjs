@@ -62,9 +62,9 @@ if (!socketPath) {
   process.exit(2);
 }
 
-let repos;
+let configured;
 try {
-  repos = fs
+  configured = fs
     .readFileSync(reposFile, "utf8")
     .split("\n")
     .map((line) => line.split("#")[0].trim())
@@ -73,12 +73,23 @@ try {
   console.error(`crew-broker: cannot read ${reposFile}: ${error.message}`);
   process.exit(2);
 }
-if (repos.length === 0) {
+if (configured.length === 0) {
   console.error(
     `crew-broker: ${reposFile} names no repositories; refusing to run with an empty allowlist`,
   );
   process.exit(2);
 }
+
+// GitHub's access-token request takes repository names, not the owner/name this
+// allowlist is written as: `repositories: ["crew-sandbox"]`. A full name there is a
+// repository no installation has, and the live endpoint answers 422 for it. So one
+// parse of each line is both the entry a caller is checked against and the name GitHub
+// is asked for, which is what keeps the policy the operator reviews and the request
+// the broker sends from naming different repositories. `indexOf` is -1 for an entry
+// written bare, as repos-allow.example does, and slice(0) is then that entry.
+const allowlist = new Map(
+  configured.map((entry) => [entry, entry.slice(entry.indexOf("/") + 1)]),
+);
 
 // The fingerprint GitHub shows beside a generated key, computed from the public
 // half. Printing it lets an operator confirm the vault holds the key they think it
@@ -174,14 +185,14 @@ const installationId = async () => {
   return discovered;
 };
 
-const mint = async (repo) => {
+const mint = async (repo, name) => {
   const id = await installationId();
   const { status, payload } = await api(
     `/app/installations/${id}/access_tokens`,
     {
       method: "POST",
       body: JSON.stringify({
-        repositories: [repo],
+        repositories: [name],
         permissions: { contents: "write", pull_requests: "write" },
       }),
     },
@@ -280,7 +291,11 @@ const handle = async (request, response) => {
   }
 
   if (request.method === "GET" && route.pathname === "/health") {
-    reply(response, 200, { ok: true, issued: issued.size, repos });
+    reply(response, 200, {
+      ok: true,
+      issued: issued.size,
+      repos: [...allowlist.keys()],
+    });
     return;
   }
 
@@ -304,7 +319,10 @@ const handle = async (request, response) => {
       });
       return;
     }
-    if (!repos.includes(repo)) {
+    // The value is the name GitHub takes, so the entry this request passed and the
+    // name it is about to be minted under come from the same line of the allowlist.
+    const name = allowlist.get(repo);
+    if (name === undefined) {
       console.error(`DENY task=${task} repo=${repo}`);
       reply(response, 403, { error: `${repo} is not in the broker allowlist` });
       return;
@@ -316,7 +334,7 @@ const handle = async (request, response) => {
       return;
     }
     try {
-      const minted = await mint(repo);
+      const minted = await mint(repo, name);
       issued.set(task, {
         token: minted.token,
         repo,
@@ -595,7 +613,7 @@ const start = async () => {
   }
   console.error(
     `crew-broker: listening on ${socketPath} (dir 0${(dir.mode & 0o777).toString(8)}, ` +
-      `socket 0600) for ${repos.join(", ")} key=${keyFingerprint()}`,
+      `socket 0600) for ${[...allowlist.keys()].join(", ")} key=${keyFingerprint()}`,
   );
 };
 
