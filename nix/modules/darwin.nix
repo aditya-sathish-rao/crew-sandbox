@@ -268,7 +268,12 @@ in
         type = lib.types.nullOr lib.types.path;
         default = null;
         example = "/etc/crew-sandbox/repos-allow";
-        description = "Repository allowlist. Null uses the example compiled into the binary.";
+        description = ''
+          Repository allowlist, one OWNER/NAME per line. Null uses the example compiled
+          into the binary, whose single entry is a placeholder that no installation has:
+          set this to a file naming the repositories this host's App is installed on
+          before using repository mode.
+        '';
       };
 
       extraArgs = lib.mkOption {

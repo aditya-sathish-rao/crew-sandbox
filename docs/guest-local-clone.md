@@ -143,6 +143,11 @@ out and commits it, because the guest holds no credential between runs.
 - **Where does the clone come from?** `https://github.com/OWNER/NAME` through the
   egress proxy, which already allows `github.com`. No bundle or mirror endpoint was
   added to the broker.
+- **How is a repository authorized?** The broker's allowlist is one `OWNER/NAME` entry
+  per line, the same spelling as the clone URL, and both the CLI's preflight and the
+  broker compare it exactly. A bare repository name matches nothing, so the broker
+  refuses an allowlist written that way at startup and the CLI's refusal names the
+  required form. The embedded example is a placeholder to copy, not policy.
 - **What happens to the clone at teardown?** `destroy` discards the disk, so the
   clone and anything unpushed go with it. `down` keeps it, so a stopped guest keeps
   uncommitted work; the next run of the same `--task` picks it up. This is stated in

@@ -684,6 +684,10 @@ func TestRepositoryModeRefusesARepositoryTheBrokerWillNotMintFor(t *testing.T) {
 	if !strings.Contains(err.Error(), "allowlist") || !strings.Contains(err.Error(), "someone/else") {
 		t.Fatalf("the refusal does not name the repository and the allowlist: %v", err)
 	}
+	// The failure is the operator's chance to learn the required form, so it names it.
+	if !strings.Contains(err.Error(), "OWNER/NAME") {
+		t.Fatalf("the refusal does not say how an allowlist entry is spelled: %v", err)
+	}
 }
 
 func TestRepositoryModeRefusesAMintTheBrokerRejects(t *testing.T) {

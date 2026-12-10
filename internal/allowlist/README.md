@@ -19,9 +19,13 @@ package rather than keeping their own copies, so there is one place to edit and 
 the two to drift apart.
 
 The format is shared: one entry per line, `#` starts a comment, a leading dot matches a
-domain and its subdomains. `Parse`, `HostAllowed` and `RepoAllowed` implement it. The tests
-assert the embedded examples are non-empty and that `api.github.com` is present — it was
-once missing, which broke every `gh` call while the proxy looked healthy.
+domain and its subdomains. `Parse`, `HostAllowed` and `RepoAllowed` implement it. The
+repository file is stricter in what an entry means: it is `OWNER/NAME`, the same spelling
+as the clone URL, and `RepoAllowed` compares it exactly, so a bare repository name matches
+nothing. The broker refuses an allowlist entry that is not `OWNER/NAME` at startup rather
+than leaving a run to fail at the end. The tests assert the embedded examples are non-empty,
+that every embedded repository entry is `OWNER/NAME`, and that `api.github.com` is present -
+it was once missing, which broke every `gh` call while the proxy looked healthy.
 
 An empty file is an error, not "deny everything": a proxy or broker that starts and then
 refuses every request reads as a broken component rather than a missing policy.

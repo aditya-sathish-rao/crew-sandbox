@@ -80,16 +80,27 @@ if (configured.length === 0) {
   process.exit(2);
 }
 
-// GitHub's access-token request takes repository names, not the owner/name this
-// allowlist is written as: `repositories: ["crew-sandbox"]`. A full name there is a
-// repository no installation has, and the live endpoint answers 422 for it. So one
-// parse of each line is both the entry a caller is checked against and the name GitHub
-// is asked for, which is what keeps the policy the operator reviews and the request
-// the broker sends from naming different repositories. `indexOf` is -1 for an entry
-// written bare, as repos-allow.example does, and slice(0) is then that entry.
-const allowlist = new Map(
-  configured.map((entry) => [entry, entry.slice(entry.indexOf("/") + 1)]),
-);
+// GitHub's access-token request takes a bare repository name, not the OWNER/NAME
+// this allowlist is written as: `repositories: ["crew-sandbox"]`. A full name there
+// is a repository no installation has, and the live endpoint answers 422 for it, so
+// one parse of each line is both the entry a caller is checked against and the name
+// GitHub is asked for. That keeps the policy the operator reviews and the request the
+// broker sends from naming different repositories.
+//
+// The spelling is OWNER/NAME and the comparison is exact, which is what the CLI that
+// asks for a token does too. Refusing any other shape here turns a bare entry into a
+// startup error the operator can read, rather than a 403 at the end of a run.
+const allowlist = new Map();
+for (const entry of configured) {
+  const parts = entry.split("/");
+  if (parts.length !== 2 || parts[0] === "" || parts[1] === "") {
+    console.error(
+      `crew-broker: ${reposFile} has ${JSON.stringify(entry)}; entries are one OWNER/NAME per line`,
+    );
+    process.exit(2);
+  }
+  allowlist.set(entry, parts[1]);
+}
 
 // The fingerprint GitHub shows beside a generated key, computed from the public
 // half. Printing it lets an operator confirm the vault holds the key they think it
@@ -359,7 +370,9 @@ const handle = async (request, response) => {
     const name = allowlist.get(repo);
     if (name === undefined) {
       console.error(`DENY task=${task} repo=${repo}`);
-      reply(response, 403, { error: `${repo} is not in the broker allowlist` });
+      reply(response, 403, {
+        error: `${repo} is not in the broker allowlist; entries are spelled OWNER/NAME and compared exactly`,
+      });
       return;
     }
     let held = issued.get(task);

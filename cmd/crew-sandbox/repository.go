@@ -35,7 +35,8 @@ import (
 
 // repositoryPattern is OWNER/NAME as the clone URL and the broker allowlist spell
 // it. It is narrow on purpose: the value reaches a URL and a guest command, so a
-// character that means something to either has no business in it.
+// character that means something to either has no business in it. The allowlist
+// comparison is exact, so this is also the only spelling an entry may take.
 var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$`)
 
 // taskPattern is the alphabet a task id may use. The id becomes a directory name and
@@ -221,7 +222,7 @@ func requireRepository(ctx context.Context, brokerSocket, repo string) error {
 		}
 	}
 	return fmt.Errorf(
-		"run: %s is not on the broker's repository allowlist [%s]; the broker will not mint a token for it",
+		"run: %s is not on the broker's repository allowlist [%s]; entries are spelled OWNER/NAME and compared exactly, and the broker will not mint a token for anything else",
 		repo, strings.Join(repos, ", "),
 	)
 }

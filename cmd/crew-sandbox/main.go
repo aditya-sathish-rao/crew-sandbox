@@ -67,7 +67,8 @@ proxy flags:
   --egress-allow FILE    hostname allowlist; empty uses the embedded example
 
 broker flags:
-  --repos-allow FILE     repository allowlist; empty uses the embedded example
+  --repos-allow FILE     repository allowlist, one OWNER/NAME per line; empty uses the
+                         embedded example, whose single entry is a placeholder
   --socket PATH          Unix socket to listen on; empty uses the per-user default
 
 check flags:
@@ -647,7 +648,7 @@ func cmdBroker(ctx context.Context, args []string) error {
 	appID := fs.String("app-id", "", "GitHub App ID (not a secret)")
 	socket := fs.String("socket", "", "Unix socket to listen on; empty uses the per-user default")
 	installation := fs.String("installation", "", "pin the installation ID")
-	reposAllow := fs.String("repos-allow", "", "repository allowlist file; empty uses the embedded example")
+	reposAllow := fs.String("repos-allow", "", "repository allowlist file, one OWNER/NAME per line; empty uses the embedded placeholder example")
 	selftest := fs.Bool("selftest", false, "run the signing self-test and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -802,7 +803,7 @@ func cmdCheck(ctx context.Context, args []string) error {
 	writable := fs.Bool("writable", os.Getenv("CREW_WRITABLE") == "true", "the workspace mount is read-write")
 	repository := fs.String("repository", envOr("CREW_REPOSITORY", ""), "OWNER/NAME the guest cloned for repository mode")
 	egressAllow := fs.String("egress-allow", envOr("CREW_EGRESS_ALLOW", ""), "hostname allowlist the proxy gate enforces")
-	reposAllow := fs.String("repos-allow", envOr("CREW_REPOS_ALLOW", ""), "repository allowlist the broker gate mints against")
+	reposAllow := fs.String("repos-allow", envOr("CREW_REPOS_ALLOW", ""), "repository allowlist, one OWNER/NAME per line, the broker gate mints against")
 	expectedTools := fs.String("expected-tools", envOr("CREW_EXPECTED_TOOLS", ""), "space-separated tools the toolchain gate must find")
 	modelUpstream := fs.String("model-upstream", envOr("CREW_MODEL_UPSTREAM", ""), "model provider base URL the gateway forwards to")
 	modelKeyEnv := fs.String("model-key-env", envOr("CREW_MODEL_KEY_ENV", "CREW_MODEL_KEY"), "vault secret holding the model key")

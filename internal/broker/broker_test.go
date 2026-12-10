@@ -173,6 +173,37 @@ func TestMintSendsTheBareRepositoryNameGitHubTakes(t *testing.T) {
 	}
 }
 
+// One spelling, compared exactly. A bare entry can never match the OWNER/NAME a
+// repository-mode run sends, so the broker refuses it at startup rather than leaving
+// the run to fail with a 403 after the guest has done its work.
+func TestBrokerRefusesAnAllowlistEntryThatIsNotOwnerName(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not on PATH")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p, err := Command(ctx, Config{
+		AppID:      "12345",
+		PrivateKey: testPrivateKey(t),
+		Repos:      []byte("crew-sandbox\n"),
+		Socket:     freeSocket(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Cleanup)
+	var stderr syncBuffer
+	p.Cmd.Stderr = &stderr
+
+	err = p.Cmd.Run()
+	if err == nil {
+		t.Fatalf("the broker started with a bare allowlist entry\n%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "OWNER/NAME") {
+		t.Fatalf("the refusal does not name the required spelling: %s", stderr.String())
+	}
+}
+
 // A fatal rejection must not take the tokens with it. They live only in the broker's
 // memory, so a death that does not revoke leaves credentials nobody can invalidate.
 func TestFatalErrorRevokesTokensBeforeExit(t *testing.T) {

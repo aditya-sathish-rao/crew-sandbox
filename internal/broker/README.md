@@ -19,7 +19,9 @@ revokes every token it still remembers, capped at three seconds, before exiting:
 unhandled rejection exits 1, and SIGTERM or SIGINT - the signals `run` sends on cancel
 and launchd sends on stop or restart - exit 128+signal. The Go layer supplies the App ID,
 the private key from a vault provider, and the repository allowlist from
-`internal/allowlist`. The key is passed
+`internal/allowlist`. Each allowlist entry is `OWNER/NAME`, matched exactly against the
+repository a caller asks for; the broker refuses any other spelling at startup, because a
+bare name could never match the `OWNER/NAME` a run sends. The key is passed
 through the child's environment, never argv, so it does not appear in `ps` output.
 
 Reaching the broker is the credential, so the transport is the authentication. It listens

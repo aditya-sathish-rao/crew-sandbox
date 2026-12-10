@@ -81,6 +81,26 @@ else
   flunk "a repository outside the allowlist is refused before minting (got ${code})"
 fi
 
+# The entry is written OWNER/NAME, which is the spelling repository mode sends, and the
+# comparison is exact. Assert both: the gate has to exercise the convention its docs
+# teach, and a bare repository name has to miss rather than match by its name component.
+if [[ "$repos" =~ ^[^/]+/[^/]+$ ]]; then
+  pass "the allowlisted repository is spelled OWNER/NAME ($repos)"
+else
+  flunk "the allowlisted repository is spelled OWNER/NAME (got '$repos')"
+  exit 1
+fi
+
+bare=${repos#*/}
+code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' --unix-socket "$sock" -X POST \
+  -H 'content-type: application/json' \
+  -d "{\"task\":\"$task\",\"repo\":\"$bare\"}" "$base/token" 2>/dev/null || echo 000)
+if [[ "$code" == 403 ]]; then
+  pass "a bare repository name is refused; the allowlist is compared exactly"
+else
+  flunk "a bare repository name is refused (got ${code})"
+fi
+
 mint=$(curl -sS -m 20 --unix-socket "$sock" -X POST -H 'content-type: application/json' \
   -d "{\"task\":\"$task\",\"repo\":\"$repos\"}" "$base/token" 2>/dev/null)
 token=$(printf '%s' "$mint" | jq -r '.token // empty')

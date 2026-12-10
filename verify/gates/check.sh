@@ -560,6 +560,11 @@ phase_broker() {
     echo "broker: pass --other-repo owner/name, one this App is installed on but the token should not reach." >&2
     return 1
   fi
+  if [[ -z "$repos_allow" ]]; then
+    echo "broker: no repository allowlist was given; the embedded example is a placeholder." >&2
+    echo "broker: pass --repos-allow FILE naming the repositories this App is installed on, one OWNER/NAME per line." >&2
+    return 1
+  fi
   if [[ -e "$broker_socket" ]]; then
     echo "broker: ${broker_socket} already exists; stop that broker and rerun." >&2
     return 1

@@ -79,9 +79,11 @@ crew-sandbox: pushed agent/crew-7f3a1c02 to acme/widget; review it with, in a ho
 What happens, in order:
 
 1. The CLI asks the running broker, over its Unix socket, which repositories it will mint
-   for. A broker that is not answering, or a repository that is not on its allowlist,
-   fails the run before the guest starts. One token is then minted for one repository and
-   one task.
+   for. The broker's allowlist (`--repos-allow FILE`) is one `OWNER/NAME` entry per line,
+   spelled exactly as the clone URL is and compared exactly; a bare repository name
+   matches nothing, and the broker refuses an allowlist written that way at startup. A
+   broker that is not answering, or a repository that is not on its allowlist, fails the
+   run before the guest starts. One token is then minted for one repository and one task.
 2. The guest clones `https://github.com/OWNER/NAME` through the egress proxy into
    `/home/agent/work/<task>` and creates the branch `agent/<task>`. No host directory is
    mounted, so there is nowhere for the agent to plant a hook, a `Makefile` or an
@@ -353,13 +355,16 @@ $ crew-sandbox check all \
     --expected-tools "pi gh" \
     --model-upstream https://api.example.com/v1 \
     --app-id 123456 \
-    --other-repo owner/elsewhere
+    --other-repo owner/elsewhere \
+    --repos-allow /etc/crew-sandbox/repos-allow
 ```
 
 `toolchain` needs `--expected-tools`, `model` needs `--model-upstream` and a vault secret
-named by `--model-key-env`, and `broker` needs `--app-id` and `--other-repo`. A phase
-whose input is missing fails with the reason instead of passing over an assertion it
-could not make.
+named by `--model-key-env`, and `broker` needs `--app-id`, `--other-repo` and
+`--repos-allow`. The repository allowlist is one `OWNER/NAME` entry per line, compared
+exactly; the embedded example names a placeholder, so an operator passes their own file.
+A phase whose input is missing fails with the reason instead of passing over an assertion
+it could not make.
 
 `check headless` is different: it reports the host's own settings, needs no guest, takes
 no input, and is therefore not part of `check all`. It reads the machine's real paths and
@@ -381,7 +386,7 @@ $ crew-sandbox check redteam --workspace /path/to/repo --redteam-log redteam.log
 ### What a run reports
 
 Every phase prints one line per assertion it reaches, so these counts are what a healthy
-run prints. With one expected tool and every input supplied, `check all` prints 91, or 93
+run prints. With one expected tool and every input supplied, `check all` prints 93, or 95
 when it is given `--repository` and the two extra `guest` assertions that adds:
 
 | Phase | Assertions | Needs |
@@ -391,7 +396,7 @@ when it is given `--repository` and the two extra `guest` assertions that adds:
 | `toolchain` | 3 + one per `--expected-tools` name | `--expected-tools` |
 | `proxy` | 10 | a running guest; starts its own keyless proxy |
 | `model` | 22 | `--model-upstream`, the model key in the vault, and an applied guest configuration |
-| `broker` | 23 | `--app-id`, `--other-repo`, and the App private key in the vault |
+| `broker` | 25 | `--app-id`, `--other-repo`, `--repos-allow`, and the App private key in the vault |
 | `redteam` | 7 | a running guest; one line per attack, `BLOCKED` or `SKIP` |
 | `headless` | 7, or 8 when automatic sign-in is on | the host itself, after `darwin-rebuild switch`; no guest |
 
@@ -424,6 +429,12 @@ token-guard and clone/push lines were added with repository mode on 2026-12-01. 
 probes and repository-mode assertions belong to a guest created for repository mode,
 not the 2026-11-23 guest (see the `guest` note above). That guest and its
 clone/commit/push path were driven live on 2026-12-10; `broker` is a host-only phase.
+
+The `broker` block records the 2026-12-01 run, so it has 23 assertions and names the
+allowlist entry of that run (`crew-broker`, a bare name). The gate now spells an entry
+`OWNER/NAME` and compares it exactly, adds the two assertions that say so, and requires
+its own `--repos-allow`: a current run prints 25 and names the operator's entry, not
+`crew-broker`.
 
 ```console
 $ crew-sandbox check guest --workspace /tmp/test-repo    # 2026-11-23
@@ -490,7 +501,7 @@ PASS  the guest still cannot reach the internet without the proxy
 
 model: pass
 
-$ crew-sandbox check broker --app-id 5853565 --other-repo aditya-sathish-rao/agentic-dev-env
+$ crew-sandbox check broker --app-id 5853565 --other-repo aditya-sathish-rao/agentic-dev-env  # 2026-12-01
 
 broker: starting the broker with the vault key for the duration of this gate
 broker: approve the vault prompt if one appears
