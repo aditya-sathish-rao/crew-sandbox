@@ -14,12 +14,12 @@ written and reviewed, not where they are read from at run time.
 of what a gate needs; it covers the unit tests (including `node --check` on both `.mjs`),
 a prettier check, and the two `--selftest` runs instead.
 
-The gates run on the operator's own machine rather than in CI; the flake checks and the
-package build are in CI ([`../.github/workflows/ci.yml`](../.github/workflows/ci.yml)).
-No hosted runner can nest the
-guest — GitHub's arm64 macOS runners cannot nest a Virtualization.framework VM, and the
-guest is arm64 — and the boundary they measure is that machine's. The README's
-"Where the gates run" has the full argument.
+The gates run on the operator's own machine rather than in CI;
+[the README's "Where the gates run"](../README.md#where-the-gates-run) owns which
+workflows run the checks and the binary build, and has the full argument. No hosted
+runner can nest the guest — GitHub's arm64 macOS runners cannot nest a
+Virtualization.framework VM, and the guest is arm64 — and the boundary they measure is
+that machine's.
 
 A gate is a test of the boundary, not of the code that implements it. It asks the guest
 to do the forbidden thing and requires it to fail, so a change made by hand on a running
