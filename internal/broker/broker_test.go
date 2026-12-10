@@ -321,6 +321,68 @@ func TestALapsedHeldTokenDoesNotBlockItsTask(t *testing.T) {
 	}
 }
 
+// The lapse rule is about the credential, not the repository the request names: a task
+// id whose only token GitHub already expired must not stay blocked when the operator
+// later reuses it for another allowlisted repository.
+func TestALapsedHeldTokenDoesNotBlockItsTaskInAnotherRepository(t *testing.T) {
+	const otherRepo = "aditya-sathish-rao/other"
+	b := startFakeBroker(t, fakeGitHubOptions{
+		expiresAt: "2000-01-01T00:00:00Z",
+		repos:     []string{testRepo, otherRepo},
+	})
+
+	status, first, err := postMintFor(b.socket, "moved", testRepo, "")
+	if err != nil {
+		t.Fatalf("the first mint: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("the first mint = %d, want 200: %v\n%s", status, first, b.stderr)
+	}
+
+	status, second, err := postMintFor(b.socket, "moved", otherRepo, "")
+	if err != nil {
+		t.Fatalf("the mint in another repository: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("a mint in another repository whose held token has expired = %d, want 200: %v\n%s", status, second, b.stderr)
+	}
+	if second["token"] == first["token"] {
+		t.Fatalf("the mint handed back the expired token %v", first["token"])
+	}
+	if held := issuedCount(t, b.socket); held != 1 {
+		t.Fatalf("the broker holds %d tokens for one task, want 1", held)
+	}
+}
+
+// A live token still makes its task one repository, so the request that names another
+// one is refused and told how an operator clears a task id no run is using.
+func TestATaskInAnotherRepositoryIsRefusedWhileItsTokenIsLive(t *testing.T) {
+	const otherRepo = "aditya-sathish-rao/other"
+	b := startFakeBroker(t, fakeGitHubOptions{repos: []string{testRepo, otherRepo}})
+
+	status, first, err := postMintFor(b.socket, "pinned", testRepo, "")
+	if err != nil {
+		t.Fatalf("the first mint: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("the first mint = %d, want 200: %v\n%s", status, first, b.stderr)
+	}
+
+	status, second, err := postMintFor(b.socket, "pinned", otherRepo, "")
+	if err != nil {
+		t.Fatalf("the mint in another repository: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusConflict {
+		t.Fatalf("a mint in another repository while the held token is live = %d, want 409: %v\n%s", status, second, b.stderr)
+	}
+	if message, _ := second["error"].(string); !strings.Contains(message, "crew-sandbox down") {
+		t.Fatalf("the refusal does not name the way to clear a held task: %q", message)
+	}
+	if held := issuedCount(t, b.socket); held != 1 {
+		t.Fatalf("the broker holds %d tokens for one task, want 1", held)
+	}
+}
+
 // One task is one run at a time even when two runs ask in the same instant. The guard
 // was a lookup before the mint, so both requests saw an empty table, both minted, and
 // the second entry overwrote the first: a live token nothing could revoke.
@@ -595,6 +657,9 @@ type fakeGitHubOptions struct {
 	// failFirstMint refuses the first mint, so a test can watch the broker give up a
 	// reservation it never filled.
 	failFirstMint bool
+	// repos is the allowlist the broker reads, so a test can give it a second
+	// repository. Empty means testRepo alone.
+	repos []string
 }
 
 // startFakeBroker launches the broker with the fake GitHub preloaded.
@@ -630,7 +695,11 @@ func startFakeBroker(t *testing.T, opts fakeGitHubOptions) *fakeBroker {
 	}
 
 	socket := freeSocket(t)
-	p, stderr := startBroker(t, socket, "--import="+harness)
+	repos := opts.repos
+	if len(repos) == 0 {
+		repos = []string{testRepo}
+	}
+	p, stderr := startBrokerWithRepos(t, socket, repos, "--import="+harness)
 	return &fakeBroker{process: p, stderr: stderr, log: logPath, socket: socket}
 }
 
@@ -645,10 +714,17 @@ func startFatalBroker(t *testing.T, hang string) *fakeBroker {
 // nodeFlags are spliced in ahead of the script. It returns the process and its stderr.
 func startBroker(t *testing.T, socket string, nodeFlags ...string) (*Process, *syncBuffer) {
 	t.Helper()
+	return startBrokerWithRepos(t, socket, []string{testRepo}, nodeFlags...)
+}
+
+// startBrokerWithRepos is startBroker for a test that needs more than the one
+// repository the broker is usually allowlisted for.
+func startBrokerWithRepos(t *testing.T, socket string, repos []string, nodeFlags ...string) (*Process, *syncBuffer) {
+	t.Helper()
 	p, err := Command(context.Background(), Config{
 		AppID:          "12345",
 		PrivateKey:     testPrivateKey(t),
-		Repos:          []byte(testRepo + "\n"),
+		Repos:          []byte(strings.Join(repos, "\n") + "\n"),
 		Socket:         socket,
 		InstallationID: "999",
 	})
@@ -699,7 +775,12 @@ func mint(t *testing.T, socket, task string) {
 // postMint is one POST /token with the broker's answer decoded, for tests that assert
 // on the status rather than only that the mint succeeded.
 func postMint(socket, task, supersedes string) (int, map[string]any, error) {
-	body := fmt.Sprintf(`{"task":%q,"repo":%q`, task, testRepo)
+	return postMintFor(socket, task, testRepo, supersedes)
+}
+
+// postMintFor is postMint for a test that names a repository other than testRepo.
+func postMintFor(socket, task, repo, supersedes string) (int, map[string]any, error) {
+	body := fmt.Sprintf(`{"task":%q,"repo":%q`, task, repo)
 	if supersedes != "" {
 		body += fmt.Sprintf(`,"supersedes":%q`, supersedes)
 	}

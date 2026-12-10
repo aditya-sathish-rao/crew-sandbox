@@ -198,7 +198,8 @@ Repository mode's GitHub tokens get the same treatment with one more step: `run
 --repository` mints one host-side over the broker's Unix socket (3.8), hands it into the
 guest for the length of that run only - a `0600` file that the guest's git credential
 helper reads, never an argv - and takes it back out before revoking it. The guest never
-reaches the broker, so its port stays closed. Installation tokens live one hour, so the
+reaches the broker, whose only transport is the host's Unix socket and which has no TCP
+listener at all. Installation tokens live one hour, so the
 token minted for the clone is not what publishes: immediately before the push the CLI
 asks the broker to replace it with a fresh one for the same task and repository, and a
 push that is still refused is retried once with another fresh token. The broker mints the

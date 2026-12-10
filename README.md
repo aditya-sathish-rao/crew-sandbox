@@ -424,11 +424,13 @@ current `lima.yaml`). `headless` is not in this transcript: it reports the host'
 settings, and the machine that ran these gates has not been set up as a headless host
 yet.
 
-The two entry-point probes, the `repository mode` assertions and the `broker` phase's
-token-guard and clone/push lines were added with repository mode on 2026-12-01. The
-probes and repository-mode assertions belong to a guest created for repository mode,
-not the 2026-11-23 guest (see the `guest` note above). That guest and its
-clone/commit/push path were driven live on 2026-12-10; `broker` is a host-only phase.
+The two entry-point probes landed on 2026-11-24, after the 2026-11-23 recording and
+before this branch, which is why the workspace block above has only 13 assertions; the
+`repository mode` assertions and the `broker` phase's token-guard and clone/push lines
+were added with repository mode on 2026-12-01. The probes and repository-mode
+assertions belong to a guest created for repository mode, not the 2026-11-23 guest
+(see the `guest` note above). That guest and its clone/commit/push path were driven
+live on 2026-12-10; `broker` is a host-only phase.
 
 The `broker` block records the 2026-12-01 run, so it has 23 assertions and names the
 allowlist entry of that run (`crew-broker`, a bare name). The gate now spells an entry

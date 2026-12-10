@@ -115,17 +115,13 @@ func TestWorkdirIsEnteredAfterThePrivilegeDrop(t *testing.T) {
 	// limactl's own --workdir is applied to the ssh session, which runs as the Lima
 	// user before the sudo wrapper; /home/agent is 0750 agent:agent, so that cd is
 	// refused and the guest command never starts. The workdir therefore has to travel
-	// inside the wrapper and be entered as AgentUser. This drives the argv Run would
-	// hand limactl with a sudo stand-in that keeps only the words after `--`, and
-	// asserts where the command actually started and that its argv survived intact.
+	// inside the wrapper and be entered as AgentUser. This drives the wrapper that
+	// follows the sudo `--` in the argv Run would hand limactl, and asserts where the
+	// command actually started and that its argv survived intact. TestAsAgent covers
+	// the privilege drop itself.
 	dir := t.TempDir()
 	work := filepath.Join(dir, "work", "task-1")
 	if err := os.MkdirAll(work, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	fakeSudo := filepath.Join(dir, "sudo")
-	sudo := "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in --) shift; break ;; *) shift ;; esac; done\nexec \"$@\"\n"
-	if err := os.WriteFile(fakeSudo, []byte(sudo), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -145,7 +141,6 @@ func TestWorkdirIsEnteredAfterThePrivilegeDrop(t *testing.T) {
 	}
 
 	cmd := exec.Command(args[start], args[start+1:]...)
-	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("the wrapped command did not run: %v", err)

@@ -237,9 +237,9 @@ const sameToken = (presented, held) => {
 };
 
 // A held entry whose credential GitHub has already expired guards nothing: a request
-// for its task that cannot present the token must still be able to mint, or a task id
-// stays dead for as long as the broker runs. The expiry GitHub returned is the only
-// fact that says so, and an entry with no readable expiry is treated as live.
+// for its task must still be able to mint, or a task id stays dead for as long as the
+// broker runs. The expiry GitHub returned is the only fact that says so, and an entry
+// with no readable expiry is treated as live.
 const lapsed = (held) => {
   const expires = Date.parse(held.expires_at ?? "");
   return Number.isFinite(expires) && expires <= Date.now();
@@ -378,25 +378,25 @@ const handle = async (request, response) => {
     let held = issued.get(task);
     let supersededToken = null;
     if (held) {
-      if (held.repo !== repo) {
-        reply(response, 409, {
-          error: `${task} holds a token for ${held.repo}, not ${repo}; a task takes one repository`,
-        });
-        return;
-      }
-      // A replacement has to present the exact token it is superseding. That is what lets
-      // the run that minted a token refresh it for its own push, while a second run of the
-      // same task is refused: it was never given that token. A mint already in flight
-      // refuses everyone, the same run retrying included: two mints would put one live
-      // token in no table at all.
-      if (!held.minting && sameToken(body.supersedes, held.token)) {
-        supersededToken = held.token;
-      } else if (!held.minting && lapsed(held)) {
-        // GitHub has already expired this token, so it guards nothing. Keep it for the
-        // sweep that may still revoke it, and let the task be minted for again.
+      if (!held.minting && lapsed(held)) {
+        // GitHub has already expired this token, so it guards nothing, whichever
+        // repository the request names. Keep it for the sweep that may still revoke it,
+        // and let the task be minted for again.
         issued.delete(task);
         superseded.set(held.token, held.repo);
         held = undefined;
+      } else if (held.repo !== repo) {
+        reply(response, 409, {
+          error: `${task} holds a token for ${held.repo}, not ${repo}; a task takes one repository; if no run is using ${task}, \`crew-sandbox down\` clears it`,
+        });
+        return;
+      } else if (!held.minting && sameToken(body.supersedes, held.token)) {
+        // A replacement has to present the exact token it is superseding. That is what lets
+        // the run that minted a token refresh it for its own push, while a second run of the
+        // same task is refused: it was never given that token. A mint already in flight
+        // refuses everyone, the same run retrying included: two mints would put one live
+        // token in no table at all.
+        supersededToken = held.token;
       } else {
         reply(response, 409, {
           error: `${task} already holds a token; a task is one run at a time; if no run is using ${task}, \`crew-sandbox down\` clears it`,
