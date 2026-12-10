@@ -401,18 +401,32 @@ report a boundary that does not exist. `toolchain` counts what the operator name
 total is theirs. A power setting the hardware does not expose still prints one line, marked
 `N/A` rather than failed.
 
+`guest` has one deliberate asymmetry: its `run` entry-point probe starts `crew-sandbox
+run` with no `--workspace`, and `run` refuses a guest created with a mount, so a
+workspace guest reports that probe as failed and the phase with it. `attach` has no such
+restriction. Both entry-point probes pass on a guest created for repository mode, which
+is the `--repository` form of the phase; the two `repository mode` assertions likewise
+need that guest.
+
 ### A recorded run
 
-Against this repository's guests on 2026-11-23 (aarch64), with `/tmp/test-repo` mounted
-read-only. `guest` and `redteam` ran on the `crew-sandbox` guest; `model` ran on the older
-`crew` guest, whose existing home-manager generation already carried `pi` (its
-`models.json` was pointed at the new 3130 gateway port and the 3130 firewall rule was
-added to match the current `lima.yaml`). `broker` is a host-only phase. `headless` is not
-in this transcript: it reports the host's own settings, and the machine that ran these
-gates has not been set up as a headless host yet.
+This transcript joins two recordings. The `--workspace` guest, `model` and `redteam`
+blocks are from 2026-11-23 (aarch64), with `/tmp/test-repo` mounted read-only: `guest`
+and `redteam` ran on the `crew-sandbox` guest; `model` ran on the older `crew` guest,
+whose existing home-manager generation already carried `pi` (its `models.json` was
+pointed at the new 3130 gateway port and the 3130 firewall rule was added to match the
+current `lima.yaml`). `headless` is not in this transcript: it reports the host's own
+settings, and the machine that ran these gates has not been set up as a headless host
+yet.
+
+The two entry-point probes, the `repository mode` assertions and the `broker` phase's
+token-guard and clone/push lines were added with repository mode on 2026-12-01. The
+probes and repository-mode assertions belong to a guest created for repository mode,
+not the 2026-11-23 guest (see the `guest` note above). That guest and its
+clone/commit/push path were driven live on 2026-12-10; `broker` is a host-only phase.
 
 ```console
-$ crew-sandbox check guest --workspace /tmp/test-repo
+$ crew-sandbox check guest --workspace /tmp/test-repo    # 2026-11-23
 
 phase 1: the guest
 PASS  running as agent
@@ -428,8 +442,18 @@ PASS  the firewall ruleset cannot be read
 PASS  the firewall configuration is not writable
 PASS  a guest listener on every address stays off the host
 PASS  a guest listener on loopback stays off the host
+
+guest: pass
+
+# a guest created for repository mode; its run path was exercised live on 2026-12-10
+$ crew-sandbox check guest --repository aditya-sathish-rao/crew-broker
+
+# the 13 boundary assertions above, with `no host directory is mounted` in place of
+# the workspace line, plus:
 PASS  crew-sandbox run executes the command as agent, not as the Lima user
 PASS  crew-sandbox attach opens the session as agent, not as the Lima user
+PASS  repository mode: /home/agent/work is the guest's own disk, not a mount
+PASS  repository mode: the guest has git to clone and push with
 
 guest: pass
 
