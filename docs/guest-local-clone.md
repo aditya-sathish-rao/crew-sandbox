@@ -43,7 +43,7 @@ operator                               agent
   |-------------------------------------->| token file, replaced for the push
   |                                       push refs/heads/agent/<task>
   |<--------------------------------------|
-  | revoke the token, remove the file     |
+  | remove the file, revoke the token     |
   | operator reviews agent/<task>, merges or discards
 ```
 
@@ -169,9 +169,9 @@ out and commits it, because the guest holds no credential between runs.
   deliberately rather than half-built.
 - **Retiring `--writable`.** The dangerous path is still one flag away. That is a
   separate decision.
-- **Per-task git identity and broker caller authentication.** The guest gets a static
-  identity so commits work; attributing a branch to a task, and authenticating the
-  broker's callers, are later phases.
+- **Per-task git identity and per-task broker authorization.** The guest gets a static
+  identity so commits work; attributing a branch to a task, and authorizing a caller as a
+  task rather than by account (SECURITY.md 3.8), are later phases.
 
 ## What this does not fix
 
