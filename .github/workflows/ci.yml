@@ -15,8 +15,10 @@ name: ci
 # the module is written to evaluate from either system, so they run here instead of
 # waiting for a capacity-constrained macOS arm64 runner. GitHub cancels such a job
 # when it cannot acquire a runner, which leaves the change with no verdict at all.
-# The package is built for the runner's aarch64-linux target; the Go source has no
-# platform-specific build files, and `packages.aarch64-darwin` still builds on a Mac.
+# The package is built for the runner's aarch64-linux target. The binary that ships to
+# a Mac is built by `.github/workflows/macos-build.yml`, a best-effort job that is
+# deliberately not required because that macOS capacity is scarce and can be cancelled
+# before it starts, so its absence is a known gap rather than a pass.
 #
 # The job runs on an arm64 runner because the flake builds for `aarch64-linux` and
 # `aarch64-darwin` only. Add a system to `flake.nix` before switching the runner

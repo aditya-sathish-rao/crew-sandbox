@@ -593,15 +593,22 @@ wired into CI, and a self-hosted runner is not worth it yet, for three reasons:
   `broker` mints a live GitHub App token, writes an agent branch and revokes. Handing those
   to a runner adds a credential surface where the tool exists to remove one.
 
-The checks behind `nix flake check` and the operator binary build *are* wired into CI:
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) builds `.#crew-sandbox` and the
-individual checks on an arm64 Linux runner - unit tests, both selftests, prettier, the
-guest-configuration evaluation, the darwin module and the example consumer, with no VM
-and no network. The checks that name macOS are evaluations that produce text and evaluate
-from either system, so they run on Linux rather than wait for a capacity-constrained
-macOS runner that can be cancelled before it starts. The package is built for the
-runner's Linux target, and `packages.aarch64-darwin` still builds on a Mac. The gates
-above are not.
+The checks behind `nix flake check` and the operator binary build *are* wired into CI.
+The required job is [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on an arm64
+Linux runner: it builds `.#crew-sandbox` and runs the individual checks - unit tests, both
+selftests, prettier, the guest-configuration evaluation, the darwin module and the example
+consumer, with no VM and no network. The checks that name macOS are evaluations that
+produce text and evaluate from either system, so they run on Linux rather than wait for a
+capacity-constrained macOS runner that can be cancelled before it starts.
+
+A separate best-effort job,
+[`.github/workflows/macos-build.yml`](.github/workflows/macos-build.yml), builds
+`.#crew-sandbox` on `macos-15`; it is the only place the binary that ships to a Mac is
+compiled, and it is deliberately outside the required check set because that macOS capacity
+is scarce and a queued job can be cancelled before it starts. A green required check
+therefore does not imply a macOS build: when the macOS job does not run, or is cancelled,
+that absence is a known gap in coverage, not a pass. The gates above are not wired into CI
+at all.
 
 A self-hosted runner on a spare Mac is the only way to run the gates in CI. It becomes worth
 arguing for when someone other than the operator needs the result — and it would mean that
