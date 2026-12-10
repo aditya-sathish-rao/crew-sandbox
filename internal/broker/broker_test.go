@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -144,6 +146,30 @@ func TestSocketIsOwnerOnlyAndTheKernelRefusesAnUntraversableDirectory(t *testing
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	if _, err := net.Dial("unix", socket); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("dial with an untraversable directory = %v, want EACCES", err)
+	}
+}
+
+// The access-token endpoint takes bare repository names. A full "owner/name" there
+// names a repository the installation does not have, and the live endpoint answers
+// 422 for it: the broker asked for the allowlist entry verbatim and the emulated
+// GitHub accepted it, so no test ever saw the mismatch. What the API reads is the
+// request body, so the body is what this asserts, and the fake now answers it the way
+// GitHub does - which is what makes the old body fail here rather than in production.
+func TestMintSendsTheBareRepositoryNameGitHubTakes(t *testing.T) {
+	b := startFakeBroker(t, fakeGitHubOptions{})
+	mint(t, b.socket, "mint-shape")
+
+	var body struct {
+		Repositories []string `json:"repositories"`
+	}
+	if err := json.Unmarshal([]byte(mintBody(t, b.log)), &body); err != nil {
+		t.Fatalf("the mint body is not json: %v", err)
+	}
+	// The allowlist the test configures is aditya-sathish-rao/crew-sandbox. The name
+	// after the slash is the requirement, so it is written out here rather than derived
+	// by the code under test.
+	if want := []string{"crew-sandbox"}; !slices.Equal(body.Repositories, want) {
+		t.Fatalf("the mint asked for %q, want %q\n%s", body.Repositories, want, b.stderr)
 	}
 }
 
@@ -406,6 +432,25 @@ func readLog(t *testing.T, path string) string {
 		t.Fatalf("reading the fake GitHub log: %v", err)
 	}
 	return string(body)
+}
+
+// mintBody is the body the broker sent to the access-token endpoint, as the fake
+// GitHub recorded it: the request line is followed by its BODY line.
+func mintBody(t *testing.T, path string) string {
+	t.Helper()
+	lines := strings.Split(readLog(t, path), "\n")
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "POST https://api.github.com/app/installations/") ||
+			!strings.HasSuffix(line, "/access_tokens") {
+			continue
+		}
+		if i+1 < len(lines) && strings.HasPrefix(lines[i+1], "BODY ") {
+			return strings.TrimPrefix(lines[i+1], "BODY ")
+		}
+		t.Fatalf("the fake recorded no body for the mint\n%s", strings.Join(lines, "\n"))
+	}
+	t.Fatalf("the broker never asked for a token\n%s", strings.Join(lines, "\n"))
+	return ""
 }
 
 // brokerURL is the placeholder base the socket client dials: a Unix socket has no
