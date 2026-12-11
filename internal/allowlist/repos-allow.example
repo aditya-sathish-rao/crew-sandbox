@@ -1,10 +1,14 @@
 # An example repository allowlist. The broker may mint a task token only for a
-# repository named here, one per line. Copy it and pass your own with
-# --repos-allow; the embedded copy is only a fallback.
+# repository named here, one per line, spelled OWNER/NAME. The CLI and the broker
+# compare an entry exactly, so a bare repository name matches nothing: spell every
+# line as the clone URL does.
+#
+# Copy it to your own path and pass that with --repos-allow; the embedded copy is only
+# a fallback, and its single entry is a placeholder no GitHub App installation has.
+# Add a line when you start a new project, and install the App on that repo too.
 #
 # The App installation is the hard limit: a token for a repo outside it is refused
 # by GitHub. This file is the policy on top, so a task cannot ask for a different
-# project than the one it is working on. Add a line when you start a new project,
-# and install the App on that repo too.
+# project than the one it is working on.
 
-crew-broker
+acme/widget

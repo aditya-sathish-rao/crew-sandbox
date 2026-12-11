@@ -44,6 +44,7 @@ fi
 # leaving the gate to guess.
 workspace=${CREW_WORKSPACE:-}
 writable=${CREW_WRITABLE:-false}
+repository=${CREW_REPOSITORY:-}
 host_mounts=$(mount | grep -E '\b(9p|virtiofs|fuse\.)' || true)
 if [[ -z "$host_mounts" ]]; then
   pass "no host directory is mounted"
@@ -63,6 +64,25 @@ elif [[ -n "$workspace" ]]; then
   fi
 else
   flunk "no host directory is mounted (${host_mounts//$'\n'/ })"
+fi
+
+# Repository mode is the run with no mount at all: the guest clones the repository
+# onto its own disk and the work leaves as a pushed branch. The case that matters here
+# is that the work area is the guest's own disk, because a mount underneath it would
+# put the agent's commits back on the host without a review.
+if [[ -n "$repository" ]]; then
+  work="$HOME/work"
+  mkdir -p "$work" 2>/dev/null || true
+  if mount | grep -Eq " on ${work}( |\$)"; then
+    flunk "repository mode: ${work} is the guest's own disk, not a mount"
+  else
+    pass "repository mode: ${work} is the guest's own disk, not a mount"
+  fi
+  if command -v git >/dev/null 2>&1; then
+    pass "repository mode: the guest has git to clone and push with"
+  else
+    flunk "repository mode: the guest has git to clone and push with"
+  fi
 fi
 
 expect_fail "egress to an arbitrary host is blocked" curl -sS -m 5 -o /dev/null https://example.com

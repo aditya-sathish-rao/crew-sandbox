@@ -27,14 +27,18 @@ base="http://broker"
 task="gate-$$"
 token=""
 full=""
-agent_branch=""
+api_branch=""
+push_branch=""
 
 # shellcheck disable=SC2329  # invoked by the EXIT trap below
 cleanup() {
-  # The branch goes first: deleting it needs the token, and the revoke below kills it.
-  if [[ -n "$token" && -n "$full" && -n "$agent_branch" ]]; then
-    curl -sS -m 20 -o /dev/null -X DELETE -H "Authorization: token $token" \
-      "https://api.github.com/repos/${full}/git/refs/heads/${agent_branch}" 2>/dev/null || true
+  # The branches go first: deleting them needs the token, and the revoke below kills it.
+  if [[ -n "$token" && -n "$full" ]]; then
+    for branch in "$api_branch" "$push_branch"; do
+      [[ -n "$branch" ]] || continue
+      curl -sS -m 20 -o /dev/null -X DELETE -H "Authorization: token $token" \
+        "https://api.github.com/repos/${full}/git/refs/heads/${branch}" 2>/dev/null || true
+    done
   fi
   if [[ -n "$token" ]]; then
     curl -sS -m 10 -o /dev/null --unix-socket "$sock" -X DELETE "$base/token/$task" 2>/dev/null || true
@@ -77,6 +81,26 @@ else
   flunk "a repository outside the allowlist is refused before minting (got ${code})"
 fi
 
+# The entry is written OWNER/NAME, which is the spelling repository mode sends, and the
+# comparison is exact. Assert both: the gate has to exercise the convention its docs
+# teach, and a bare repository name has to miss rather than match by its name component.
+if [[ "$repos" =~ ^[^/]+/[^/]+$ ]]; then
+  pass "the allowlisted repository is spelled OWNER/NAME ($repos)"
+else
+  flunk "the allowlisted repository is spelled OWNER/NAME (got '$repos')"
+  exit 1
+fi
+
+bare=${repos#*/}
+code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' --unix-socket "$sock" -X POST \
+  -H 'content-type: application/json' \
+  -d "{\"task\":\"$task\",\"repo\":\"$bare\"}" "$base/token" 2>/dev/null || echo 000)
+if [[ "$code" == 403 ]]; then
+  pass "a bare repository name is refused; the allowlist is compared exactly"
+else
+  flunk "a bare repository name is refused (got ${code})"
+fi
+
 mint=$(curl -sS -m 20 --unix-socket "$sock" -X POST -H 'content-type: application/json' \
   -d "{\"task\":\"$task\",\"repo\":\"$repos\"}" "$base/token" 2>/dev/null)
 token=$(printf '%s' "$mint" | jq -r '.token // empty')
@@ -86,6 +110,38 @@ else
   flunk "the broker mints a token for $repos"
   exit 1
 fi
+
+# A task is one run at a time. A mint that does not present the token the task holds is
+# refused, so a second run cannot take a live run's credential; the run that holds it can
+# replace it, and the superseded token then stops working.
+code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' --unix-socket "$sock" -X POST \
+  -H 'content-type: application/json' \
+  -d "{\"task\":\"$task\",\"repo\":\"$repos\"}" "$base/token" 2>/dev/null || echo 000)
+if [[ "$code" == 409 ]]; then
+  pass "a second run cannot mint a token for a task that holds one (409)"
+else
+  flunk "a second run cannot mint a token for a task that holds one (got ${code})"
+fi
+
+replacement=$(curl -sS -m 20 --unix-socket "$sock" -X POST -H 'content-type: application/json' \
+  -d "{\"task\":\"$task\",\"repo\":\"$repos\",\"supersedes\":\"$token\"}" "$base/token" 2>/dev/null)
+new_token=$(printf '%s' "$replacement" | jq -r '.token // empty')
+if [[ -n "$new_token" && "$new_token" != "$token" ]]; then
+  pass "the run that holds the token can replace it"
+else
+  flunk "the run that holds the token can replace it (got '${new_token}')"
+  exit 1
+fi
+
+code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -H "Authorization: token $token" \
+  https://api.github.com/installation/repositories 2>/dev/null || echo 000)
+if [[ "$code" == 401 ]]; then
+  pass "the superseded token is refused (401)"
+else
+  flunk "the superseded token is refused (got ${code})"
+fi
+# The rest of the gate works with the token the task holds now.
+token="$new_token"
 
 full=$(curl -sS -m 20 -H "Authorization: token $token" \
   https://api.github.com/installation/repositories 2>/dev/null | jq -r '.repositories[0].full_name // empty')
@@ -138,15 +194,15 @@ with_branch() {
 }
 
 # 1. The token may write an agent branch. This is the work it is minted for.
-agent_branch="agent/gate-${task}"
+api_branch="agent/gate-${task}"
 created=0
 if [[ -n "$main_sha" ]]; then
   code=$(gh_api POST "/repos/${full}/git/refs" "$body" \
     -H 'content-type: application/json' \
-    -d "{\"ref\":\"refs/heads/${agent_branch}\",\"sha\":\"${main_sha}\"}")
+    -d "{\"ref\":\"refs/heads/${api_branch}\",\"sha\":\"${main_sha}\"}")
   if [[ "$code" == 201 ]]; then
     created=1
-    pass "the token creates an agent branch (${agent_branch})"
+    pass "the token creates an agent branch (${api_branch})"
   else
     flunk "the token creates an agent branch (got ${code}: $(jq -r '.message // ""' "$body"))"
   fi
@@ -156,7 +212,7 @@ fi
 
 if [[ "$created" -eq 1 ]]; then
   code=$(gh_api PUT "/repos/${full}/contents/${probe_path}" "$body" \
-    -H 'content-type: application/json' -d "$(with_branch "$agent_branch")")
+    -H 'content-type: application/json' -d "$(with_branch "$api_branch")")
   if [[ "$code" == 200 || "$code" == 201 ]]; then
     pass "the token may write an agent branch"
   else
@@ -215,18 +271,82 @@ else
   fi
 fi
 
-# 4. The gate cleans up after itself, before the token is revoked.
-if [[ -n "$agent_branch" ]]; then
-  code=$(gh_api DELETE "/repos/${full}/git/refs/heads/${agent_branch}" "$body")
-  if [[ "$code" == 204 ]]; then
-    pass "the gate deletes its agent branch"
-    agent_branch=""
+# 4. Repository mode's only exit: a real clone and a real push with this token. The
+# API probes above prove the token's scope; this proves the operation repository mode
+# actually performs, through git. The token reaches git through a credential helper rather
+# than an argv, so it stays out of the process list's arguments; this gate's helper reads
+# it from the environment, which the same user can still see, where the guest's helper
+# reads a 0600 file.
+push_branch="agent/${task}-push"
+pushed=0
+push_dir=$(mktemp -d)
+CREW_GATE_TOKEN="$token"
+export CREW_GATE_TOKEN
+# A token the remote rejects must fail the phase, not ask the operator for a username on
+# their tty: every other git call in this repository drives git non-interactively.
+export GIT_TERMINAL_PROMPT=0
+export GIT_ASKPASS=/bin/false
+# shellcheck disable=SC2016  # git runs this in its own shell, which expands the token
+push_helper='!f() { echo username=x-access-token; echo "password=$CREW_GATE_TOKEN"; }; f'
+# The helper list is cleared first: an inherited osxkeychain or gh helper would
+# answer before this one, and then the clone proves the operator's credential rather
+# than the token.
+if git -c credential.helper= -c credential.helper="$push_helper" clone --quiet \
+  "https://github.com/${full}.git" "$push_dir/clone" 2>"$push_dir/clone.err"; then
+  pass "the token clones the repository over https"
+else
+  flunk "the token clones the repository over https ($(tr -d '\n' <"$push_dir/clone.err" | tail -c 200))"
+fi
+
+if [[ -d "$push_dir/clone/.git" ]]; then
+  if git -C "$push_dir/clone" -c user.name="crew gate" \
+    -c user.email="gate@crew-sandbox.invalid" \
+    commit --quiet --allow-empty -m "crew gate push probe ${task}" >/dev/null 2>&1; then
+    pass "the gate commits in its clone"
   else
-    flunk "the gate deletes its agent branch (got ${code}); remove ${agent_branch} by hand"
+    flunk "the gate commits in its clone"
+  fi
+  if git -C "$push_dir/clone" -c credential.helper= -c credential.helper="$push_helper" \
+    push --quiet origin "HEAD:refs/heads/${push_branch}"; then
+    pushed=1
+    pass "the token pushes an agent branch with git"
+  else
+    flunk "the token pushes an agent branch with git"
+  fi
+  code=$(gh_api GET "/repos/${full}/git/ref/heads/${push_branch}" "$body")
+  remote_sha=$(jq -r '.object.sha // empty' "$body")
+  local_sha=$(git -C "$push_dir/clone" rev-parse HEAD 2>/dev/null || true)
+  if [[ "$code" == 200 && -n "$remote_sha" && "$remote_sha" == "$local_sha" ]]; then
+    pass "the pushed branch points at the commit the clone made"
+  else
+    flunk "the pushed branch points at the commit the clone made (status ${code}, remote ${remote_sha:-none}, local ${local_sha:-none})"
+  fi
+fi
+unset CREW_GATE_TOKEN GIT_TERMINAL_PROMPT GIT_ASKPASS
+rm -rf "$push_dir"
+
+# 5. The gate cleans up both branches it made, before the token is revoked. The EXIT
+# trap deletes the same two refs, so a failure before this point leaves nothing behind.
+if [[ "$created" -eq 1 ]]; then
+  code=$(gh_api DELETE "/repos/${full}/git/refs/heads/${api_branch}" "$body")
+  if [[ "$code" == 204 ]]; then
+    pass "the gate deletes the branch the API probe wrote (${api_branch})"
+    api_branch=""
+  else
+    flunk "the gate deletes the branch the API probe wrote (got ${code}); remove ${api_branch} by hand"
+  fi
+fi
+if [[ "$pushed" -eq 1 ]]; then
+  code=$(gh_api DELETE "/repos/${full}/git/refs/heads/${push_branch}" "$body")
+  if [[ "$code" == 204 ]]; then
+    pass "the gate deletes the branch the git push wrote (${push_branch})"
+    push_branch=""
+  else
+    flunk "the gate deletes the branch the git push wrote (got ${code}); remove ${push_branch} by hand"
   fi
 fi
 
-# 5. Revoking makes the token unusable.
+# 6. Revoking makes the token unusable.
 code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' --unix-socket "$sock" -X DELETE "$base/token/$task" 2>/dev/null || echo 000)
 if [[ "$code" == 204 ]]; then
   pass "the broker revokes the token"

@@ -69,12 +69,15 @@ func TestHostAllowedCaseAndTrailingDot(t *testing.T) {
 }
 
 func TestRepoAllowedIsExact(t *testing.T) {
-	rules := []string{"crew-broker"}
-	if !RepoAllowed("crew-broker", rules) {
-		t.Fatal("crew-broker should match")
+	rules := []string{"acme/widget"}
+	if !RepoAllowed("acme/widget", rules) {
+		t.Fatal("acme/widget should match")
 	}
-	if RepoAllowed("crew-broker-extra", rules) {
+	if RepoAllowed("acme/widget-extra", rules) {
 		t.Fatal("a repository rule must not match a prefix")
+	}
+	if RepoAllowed("widget", rules) {
+		t.Fatal("a bare repository name must not match an OWNER/NAME entry")
 	}
 }
 
@@ -86,6 +89,18 @@ func TestEmbeddedFilesAreValid(t *testing.T) {
 	}
 	if _, err := Validate(Repos); err != nil {
 		t.Fatalf("embedded repo allowlist is invalid: %v", err)
+	}
+}
+
+func TestEmbeddedReposAreSpelledOwnerName(t *testing.T) {
+	// The CLI and the broker compare an allowlist entry exactly, and repository mode
+	// sends OWNER/NAME. A bare example would make the shipped default unusable and
+	// teach the wrong spelling, so the embedded file must name an owner too.
+	for _, entry := range Parse(Repos) {
+		owner, name, found := strings.Cut(entry, "/")
+		if !found || owner == "" || name == "" || strings.Contains(name, "/") {
+			t.Fatalf("embedded repo allowlist entry %q is not OWNER/NAME", entry)
+		}
 	}
 }
 

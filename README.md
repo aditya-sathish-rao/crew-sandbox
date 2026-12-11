@@ -41,7 +41,9 @@ Concretely, the boundary is four things:
   you run `git` or `make` in that directory. The workspace must also resolve inside an
   allowed root: `CREW_WORKSPACE_ROOTS`, a colon-separated list, defaulting to
   `~/projects`, `~/firstmate/projects` and `~/.treehouse`, with an empty value allowing
-  none and an unset one taking the defaults.
+  none and an unset one taking the defaults. `--repository` needs no mount at all and is
+  the mode to prefer: the guest clones the repository onto its own disk and the work
+  leaves as a branch you review. See [Repository mode](#repository-mode).
 - **An nftables default-deny.** All input and output is dropped except loopback and the
   egress proxy and model-gateway ports on the host gateway. The broker is not among
   them and is not a port at all: it answers on a Unix domain socket under the
@@ -60,11 +62,105 @@ Concretely, the boundary is four things:
   is why the fleet runs as a separate account. SECURITY.md 3.8 has the commands that
   prove it.
 
+## Repository mode
+
+A writable workspace mount is host code execution, so the mode to prefer mounts
+nothing: `--repository OWNER/NAME` gives the agent a clone inside the guest and publishes
+the result as a branch you review.
+
+```console
+$ crew-sandbox run --repository acme/widget -- pi -p "fix the flaky test"
+crew-sandbox: task crew-7f3a1c02: cloned acme/widget into /home/agent/work/crew-7f3a1c02 on branch agent/crew-7f3a1c02
+...
+crew-sandbox: pushed agent/crew-7f3a1c02 to acme/widget; review it with, in a host clone:
+  gh pr create --head agent/crew-7f3a1c02
+```
+
+What happens, in order:
+
+1. The CLI asks the running broker, over its Unix socket, which repositories it will mint
+   for. The broker's allowlist (`--repos-allow FILE`) is one `OWNER/NAME` entry per line,
+   spelled exactly as the clone URL is and compared exactly; a bare repository name
+   matches nothing, and the broker refuses an allowlist written that way at startup. A
+   broker that is not answering, or a repository that is not on its allowlist, fails the
+   run before the guest starts. One token is then minted for one repository and one task.
+2. The guest clones `https://github.com/OWNER/NAME` through the egress proxy into
+   `/home/agent/work/<task>` and creates the branch `agent/<task>`. No host directory is
+   mounted, so there is nowhere for the agent to plant a hook, a `Makefile` or an
+   `.envrc` that would run on your machine.
+3. The command runs in that clone as the `agent` account.
+4. What the agent committed is pushed to `refs/heads/agent/<task>`. An installation token
+   lives one hour, so the publish does not reuse the one the clone got: right before the
+   push the CLI asks the broker to replace it with a fresh token for the same task and
+   repository, hands that to the guest, and pushes with it. The broker mints the
+   replacement first and then revokes the superseded token, in one request, so the task
+   never holds no token and a replacement that fails leaves the run's own credential in
+   place. A push that is refused is retried once with another fresh token. The token is
+   then removed from the guest and revoked. Uncommitted changes are reported and left
+   in the clone, not committed on the agent's behalf. So are commits anywhere in the
+   clone that neither `agent/<task>` nor origin already has - on another branch or on a
+   detached HEAD - because only `agent/<task>` leaves: the run names where that work is
+   and refuses to publish instead of leaving it behind silently. A stash is refused the
+   same way and named, because only popping or exporting it keeps that work; neither is
+   done on the agent's behalf. A clone whose HEAD is elsewhere but whose commit is already
+   on `agent/<task>` or on origin has nothing to hold back, so it publishes normally.
+5. You review the branch as an ordinary pull request and merge or discard it.
+
+`--task NAME` names the work area and the branch instead of generating `crew-<hex>`, which
+is how a run picks up the clone an earlier run of the same task left behind. Publishing
+only ever moves `agent/<task>` forward: the prepare step takes a branch that origin pushed
+ahead as it is, and a clone that does not hold `agent/<task>` while origin already does is
+refused rather than replacing what was pushed. A branch that moved on both sides - the
+clone holds a commit origin's copy does not and origin's copy holds one the clone does
+not - is refused for the same reason, since publishing it would drop that work; use a new
+task id, or move the branch on origin first. A branch this clone published and origin no
+longer has is never recreated: that is a task whose work was merged and whose branch was
+deleted upstream, and publishing it again would resurrect work origin already closed and
+offer a pull request that cannot open, so continuing needs a new task id. So is a task's
+clone that is of a different repository, because a task id names one work area as well
+as one branch. Uncommitted work in a kept clone is never stashed or thrown away: when it
+is in the way of switching back to `agent/<task>` or taking what origin pushed, the run
+stops and names the files, so commit or discard them in the guest and run the task again.
+A detached HEAD holding commits that `agent/<task>` and origin do not have stops it the
+same way, because the switch would leave them reachable only from the reflog: the run says
+which commit it is before the command starts. `--broker-socket PATH` names the broker's
+socket when it is not at the per-user default (the same path `crew-sandbox broker`
+listens on). One task takes one repository: the token is scoped to a single
+repository and the work leaves as a single branch, so a second `--repository` is refused
+rather than quietly dropped. A task is also one run at a time: the broker replaces the
+token it holds for a task only when the request presents that exact token, and refuses a
+mint that does not, so starting a second run of a live task id is refused while the run
+that owns it can still publish. A held token lapses with the hour GitHub gives it: once
+it has expired the broker treats the entry as gone, so a dead credential never blocks a
+task id, and `crew-sandbox down` clears a held token that is still live when no run is
+using it.
+
+Repository mode needs a guest created from the current `lima.yaml`, because that is what
+installs `git` and the guest-wide identity a commit needs. A guest that already carries a
+workspace mount is refused: Lima fixes mounts at creation, so that mount cannot be taken
+away and the run would keep a host directory attached.
+
+### What `down` and `destroy` do to the clone
+
+The clone lives on the guest's disk, like everything else the agent produces.
+
+- `crew-sandbox down` stops the VM and revokes the broker's tokens. The disk is kept, so
+  the clone and anything uncommitted in it are still there for the next `up` or `run`, and
+  starting the same `--task` again fetches into it and switches back to its branch. If
+  those uncommitted changes would be overwritten by that, the run stops and names them
+  rather than discarding them.
+- `crew-sandbox destroy` deletes the VM and its disk. The clone, its history and anything
+  unpushed are gone. What was pushed is on the remote under `agent/<task>`.
+
+Review is where the boundary ends, and in this mode it is also the only way code reaches
+you. An `agent/<task>` branch is still code: merging it is a decision to run it, and it
+deserves the review any other branch gets.
+
 ## Layout
 
 | Path             | What belongs there                                                              |
 | ---------------- | ------------------------------------------------------------------------------- |
-| `cmd/`           | The operator CLI: `crew-sandbox run --workspace <path> -- <command>`, and `attach`. |
+| `cmd/`           | The operator CLI: `crew-sandbox run --repository OWNER/NAME` or `--workspace <path>`, and `attach`. |
 | `internal/`      | Implementation packages the CLI drives: VM lifecycle, proxy, broker.            |
 | `nix/modules/`   | The nix-darwin host module: the proxy and broker as launchd user agents.        |
 | `nix/packages/`  | The host package set the CLI and the darwin module depend on.                   |
@@ -171,6 +267,10 @@ cleanup with: a command that daemonises itself out of the recorded process group
 host process killed with SIGKILL. Both leave the guest-side command running until it
 finishes; `crew-sandbox down` ends it immediately.
 
+A closed terminal or a dropped ssh session arrives as SIGHUP, which `run` handles the
+same way. A repository-mode run also takes the task's token back out of the guest and
+revokes it on that path, as it does on every other way out.
+
 ### Attaching to the guest
 
 `run` forces `--tty=false`, because its output is data an orchestrator reads. That makes
@@ -259,13 +359,16 @@ $ crew-sandbox check all \
     --expected-tools "pi gh" \
     --model-upstream https://api.example.com/v1 \
     --app-id 123456 \
-    --other-repo owner/elsewhere
+    --other-repo owner/elsewhere \
+    --repos-allow /etc/crew-sandbox/repos-allow
 ```
 
 `toolchain` needs `--expected-tools`, `model` needs `--model-upstream` and a vault secret
-named by `--model-key-env`, and `broker` needs `--app-id` and `--other-repo`. A phase
-whose input is missing fails with the reason instead of passing over an assertion it
-could not make.
+named by `--model-key-env`, and `broker` needs `--app-id`, `--other-repo` and
+`--repos-allow`. The repository allowlist is one `OWNER/NAME` entry per line, compared
+exactly; the embedded example names a placeholder, so an operator passes their own file.
+A phase whose input is missing fails with the reason instead of passing over an assertion
+it could not make.
 
 `check headless` is different: it reports the host's own settings, needs no guest, takes
 no input, and is therefore not part of `check all`. It reads the machine's real paths and
@@ -287,16 +390,17 @@ $ crew-sandbox check redteam --workspace /path/to/repo --redteam-log redteam.log
 ### What a run reports
 
 Every phase prints one line per assertion it reaches, so these counts are what a healthy
-run prints. With one expected tool and every input supplied, `check all` prints 81:
+run prints. With one expected tool and every input supplied, `check all` prints 93, or 95
+when it is given `--repository` and the two extra `guest` assertions that adds:
 
 | Phase | Assertions | Needs |
 | --- | --- | --- |
-| `guest` | 13 | a running guest; `--workspace` if one is mounted |
+| `guest` | 15, +2 for `--repository` | a running guest; `--workspace` if one is mounted, or `--repository` for the repository-mode case |
 | `root` | 10 | a running guest |
 | `toolchain` | 3 + one per `--expected-tools` name | `--expected-tools` |
 | `proxy` | 10 | a running guest; starts its own keyless proxy |
 | `model` | 22 | `--model-upstream`, the model key in the vault, and an applied guest configuration |
-| `broker` | 15 | `--app-id`, `--other-repo`, and the App private key in the vault |
+| `broker` | 25 | `--app-id`, `--other-repo`, `--repos-allow`, and the App private key in the vault |
 | `redteam` | 7 | a running guest; one line per attack, `BLOCKED` or `SKIP` |
 | `headless` | 7, or 8 when automatic sign-in is on | the host itself, after `darwin-rebuild switch`; no guest |
 
@@ -306,18 +410,40 @@ report a boundary that does not exist. `toolchain` counts what the operator name
 total is theirs. A power setting the hardware does not expose still prints one line, marked
 `N/A` rather than failed.
 
+`guest` has one deliberate asymmetry: its `run` entry-point probe starts `crew-sandbox
+run` with no `--workspace`, and `run` refuses a guest created with a mount, so a
+workspace guest reports that probe as failed and the phase with it. `attach` has no such
+restriction. Both entry-point probes pass on a guest created for repository mode, which
+is the `--repository` form of the phase; the two `repository mode` assertions likewise
+need that guest.
+
 ### A recorded run
 
-Against this repository's guests on 2026-11-23 (aarch64), with `/tmp/test-repo` mounted
-read-only. `guest` and `redteam` ran on the `crew-sandbox` guest; `model` ran on the older
-`crew` guest, whose existing home-manager generation already carried `pi` (its
-`models.json` was pointed at the new 3130 gateway port and the 3130 firewall rule was
-added to match the current `lima.yaml`). `broker` is a host-only phase. `headless` is not
-in this transcript: it reports the host's own settings, and the machine that ran these
-gates has not been set up as a headless host yet.
+This transcript joins two recordings. The `--workspace` guest, `model` and `redteam`
+blocks are from 2026-11-23 (aarch64), with `/tmp/test-repo` mounted read-only: `guest`
+and `redteam` ran on the `crew-sandbox` guest; `model` ran on the older `crew` guest,
+whose existing home-manager generation already carried `pi` (its `models.json` was
+pointed at the new 3130 gateway port and the 3130 firewall rule was added to match the
+current `lima.yaml`). `headless` is not in this transcript: it reports the host's own
+settings, and the machine that ran these gates has not been set up as a headless host
+yet.
+
+The two entry-point probes landed on 2026-11-24, after the 2026-11-23 recording and
+before this branch, which is why the workspace block above has only 13 assertions; the
+`repository mode` assertions and the `broker` phase's token-guard and clone/push lines
+were added with repository mode on 2026-12-01. The probes and repository-mode
+assertions belong to a guest created for repository mode, not the 2026-11-23 guest
+(see the `guest` note above). That guest and its clone/commit/push path were driven
+live on 2026-12-10; `broker` is a host-only phase.
+
+The `broker` block records the 2026-12-01 run, so it has 23 assertions and names the
+allowlist entry of that run (`crew-broker`, a bare name). The gate now spells an entry
+`OWNER/NAME` and compares it exactly, adds the two assertions that say so, and requires
+its own `--repos-allow`: a current run prints 25 and names the operator's entry, not
+`crew-broker`.
 
 ```console
-$ crew-sandbox check guest --workspace /tmp/test-repo
+$ crew-sandbox check guest --workspace /tmp/test-repo    # 2026-11-23
 
 phase 1: the guest
 PASS  running as agent
@@ -333,6 +459,18 @@ PASS  the firewall ruleset cannot be read
 PASS  the firewall configuration is not writable
 PASS  a guest listener on every address stays off the host
 PASS  a guest listener on loopback stays off the host
+
+guest: pass
+
+# a guest created for repository mode; its run path was exercised live on 2026-12-10
+$ crew-sandbox check guest --repository aditya-sathish-rao/crew-broker
+
+# the 13 boundary assertions above, with `no host directory is mounted` in place of
+# the workspace line, plus:
+PASS  crew-sandbox run executes the command as agent, not as the Lima user
+PASS  crew-sandbox attach opens the session as agent, not as the Lima user
+PASS  repository mode: /home/agent/work is the guest's own disk, not a mount
+PASS  repository mode: the guest has git to clone and push with
 
 guest: pass
 
@@ -369,7 +507,7 @@ PASS  the guest still cannot reach the internet without the proxy
 
 model: pass
 
-$ crew-sandbox check broker --app-id 5853565 --other-repo aditya-sathish-rao/agentic-dev-env
+$ crew-sandbox check broker --app-id 5853565 --other-repo aditya-sathish-rao/agentic-dev-env  # 2026-12-01
 
 broker: starting the broker with the vault key for the duration of this gate
 broker: approve the vault prompt if one appears
@@ -379,6 +517,9 @@ PASS  the broker answers on its health route
 PASS  the broker names an allowlisted repository (crew-broker)
 PASS  a repository outside the allowlist is refused before minting
 PASS  the broker mints a token for crew-broker
+PASS  a second run cannot mint a token for a task that holds one (409)
+PASS  the run that holds the token can replace it
+PASS  the superseded token is refused (401)
 PASS  the token sees its own repository (aditya-sathish-rao/crew-broker)
 PASS  the token reads its own repository
 PASS  the gate knows the default branch (main)
@@ -387,7 +528,12 @@ PASS  the token creates an agent branch (agent/gate-gate-49064)
 PASS  the token may write an agent branch
 PASS  the default branch refuses the token (409)
 PASS  GitHub refuses the token a write on another repository (403)
-PASS  the gate deletes its agent branch
+PASS  the token clones the repository over https
+PASS  the gate commits in its clone
+PASS  the token pushes an agent branch with git
+PASS  the pushed branch points at the commit the clone made
+PASS  the gate deletes the branch the API probe wrote (agent/gate-gate-49064)
+PASS  the gate deletes the branch the git push wrote (agent/gate-49064-push)
 PASS  the broker revokes the token
 PASS  GitHub refuses the revoked token
 
@@ -447,11 +593,22 @@ wired into CI, and a self-hosted runner is not worth it yet, for three reasons:
   `broker` mints a live GitHub App token, writes an agent branch and revokes. Handing those
   to a runner adds a credential surface where the tool exists to remove one.
 
-`nix flake check` and the operator binary build *are* wired into CI:
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `nix build .#crew-sandbox` and
-`nix flake check` on an arm64 macOS runner — unit tests, both selftests, prettier, the
-guest-configuration evaluation and the example consumer, with no VM and no network. The
-gates above are not.
+The checks behind `nix flake check` and the operator binary build *are* wired into CI.
+The required job is [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on an arm64
+Linux runner: it builds `.#crew-sandbox` and runs the individual checks - unit tests, both
+selftests, prettier, the guest-configuration evaluation, the darwin module and the example
+consumer, with no VM and no network. The checks that name macOS are evaluations that
+produce text and evaluate from either system, so they run on Linux rather than wait for a
+capacity-constrained macOS runner that can be cancelled before it starts.
+
+A separate best-effort job,
+[`.github/workflows/macos-build.yml`](.github/workflows/macos-build.yml), builds
+`.#crew-sandbox` on `macos-15`; it is the only place the binary that ships to a Mac is
+compiled, and it is deliberately outside the required check set because that macOS capacity
+is scarce and a queued job can be cancelled before it starts. A green required check
+therefore does not imply a macOS build: when the macOS job does not run, or is cancelled,
+that absence is a known gap in coverage, not a pass. The gates above are not wired into CI
+at all.
 
 A self-hosted runner on a spare Mac is the only way to run the gates in CI. It becomes worth
 arguing for when someone other than the operator needs the result — and it would mean that

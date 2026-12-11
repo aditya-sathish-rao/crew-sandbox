@@ -264,11 +264,12 @@ defaults to `crew-sandbox` and must match.
 
 ### 4.3 Assertion counts are not comparable
 
-The old gates printed 56 assertions across 6 files. The new ones print 81 across the seven
-phases `check all` runs, but the phases were restructured (`box` split into `guest` +
-`root`, `redteam` added), so the numbers do not line up one-to-one. The migration plan's
-"compare assertion counts" box should be closed as *not comparable*, with the reason
-recorded — not ticked as if the numbers matched.
+The old gates printed 56 assertions across 6 files. The new ones print the counts the
+README's "What a run reports" table records, across the seven phases `check all` runs, but
+the phases were restructured (`box` split into `guest` + `root`, `redteam` added), so the
+numbers do not line up one-to-one. The migration plan's "compare assertion counts" box
+should be closed as *not comparable*, with the reason recorded — not ticked as if the
+numbers matched.
 
 ### 4.4 The old repo never ran the host services
 

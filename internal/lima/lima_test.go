@@ -92,10 +92,68 @@ func TestAsAgentRunsAsTheUnprivilegedUser(t *testing.T) {
 	// The Lima user is the administration account and keeps passwordless sudo, so
 	// untrusted work must be wrapped as the unprivileged account or it runs as root
 	// equivalent. `-n` matters: it fails closed instead of prompting.
-	got := asAgent([]string{"go", "test", "./..."})
+	got := asAgent([]string{"go", "test", "./..."}, "")
 	want := []string{"sudo", "-n", "-u", "agent", "-H", "--", "go", "test", "./..."}
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("asAgent = %v, want %v", got, want)
+	}
+}
+
+func TestShellArgsPutEveryFlagBeforeTheInstance(t *testing.T) {
+	// limactl's grammar is `shell [flags] INSTANCE [COMMAND...]`, so a flag written after
+	// the instance becomes part of the command: `--workdir` there reached the guest as
+	// `bash --workdir ...`, which bash rejects. The workdir travels inside the agent
+	// wrapper instead, so every word limactl sees before `--` is a flag or the instance.
+	got := (Guest{Name: "crew-test"}).shellArgs([]string{"id", "-un"})
+	want := []string{"shell", "--tty=false", "crew-test", "--", "id", "-un"}
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("shellArgs = %v, want %v", got, want)
+	}
+}
+
+func TestWorkdirIsEnteredAfterThePrivilegeDrop(t *testing.T) {
+	// limactl's own --workdir is applied to the ssh session, which runs as the Lima
+	// user before the sudo wrapper; /home/agent is 0750 agent:agent, so that cd is
+	// refused and the guest command never starts. The workdir therefore has to travel
+	// inside the wrapper and be entered as AgentUser. This drives the wrapper that
+	// follows the sudo `--` in the argv Run would hand limactl, and asserts where the
+	// command actually started and that its argv survived intact. TestAsAgent covers
+	// the privilege drop itself.
+	dir := t.TempDir()
+	work := filepath.Join(dir, "work", "task-1")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	g := Guest{Name: "crew-test"}
+	argv := []string{"sh", "-c", `pwd -P; printf '<%s>\n' "$@"`, "crew-sandbox-test", "a b"}
+	args := g.shellArgs(asAgent(argv, work))
+	// Everything after the wrapper's own `--` is what sudo would run.
+	start := 0
+	for i, arg := range args {
+		if arg == "--" {
+			start = i + 1
+		}
+	}
+
+	if start == 0 || start == len(args) {
+		t.Fatalf("shellArgs did not put a command after the agent wrapper: %v", args)
+	}
+
+	cmd := exec.Command(args[start], args[start+1:]...)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("the wrapped command did not run: %v", err)
+	}
+
+	resolved, err := filepath.EvalSymlinks(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	want := []string{resolved, "<a b>"}
+	if strings.Join(lines, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("the command reported %q, want %q", lines, want)
 	}
 }
 
@@ -220,7 +278,7 @@ func TestMountOverrideEscapesBackslash(t *testing.T) {
 }
 
 // fakeShell writes a limactl that answers `shell` with the given streams and exit
-// status, so the Run and RunIO paths can be tested without a VM.
+// status, so the Run, RunInput and RunIO paths can be tested without a VM.
 func fakeShell(t *testing.T, stdout, stderr string, code int) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -574,7 +632,7 @@ func TestAttachScriptQuotesTheCommand(t *testing.T) {
 	// the literal quoting, because the quoting is an implementation detail and the
 	// argv is the contract.
 	argv := []string{"echo", "it's here", "a b", "$HOME", "back\\slash"}
-	remote := shellJoin(asAgent([]string{"bash", "-c", attachScript(argv, "")}))
+	remote := shellJoin(asAgent([]string{"bash", "-c", attachScript(argv, "")}, ""))
 
 	// A fake sudo that prints the argv it was handed, so the whole chain is exercised:
 	// the outer shell parses `remote`, sudo receives the words, and the inner

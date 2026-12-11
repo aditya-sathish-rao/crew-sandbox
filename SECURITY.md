@@ -69,6 +69,17 @@ and for the workspace before the comparison. The denylist for `/`, the home
 directory, `~/.ssh`, `~/.aws` and Lima's store remains as an independent second
 check, so a root configured too widely still cannot expose a credential store.
 
+`crew-sandbox run --repository OWNER/NAME` is the same job with no mount at all, and
+it is the mode to prefer. The guest clones the repository onto its own disk, the agent
+works and commits there, and the work leaves as `refs/heads/agent/<task>` pushed with a
+token the broker mints for that repository alone. Nothing reaches the host until the
+operator merges a pull request.
+
+That is also where the boundary ends. An agent's branch is still code: the review is the
+only thing between the agent and the operator's machine in this mode, so merging is a
+decision to run it and is worth the same scrutiny as any other branch. The mount is
+gone, not the need to read the diff.
+
 ### 3.3 Egress is default-deny, with two named doors
 
 The guest's nftables ruleset drops all input and output except loopback and
@@ -183,6 +194,25 @@ It authenticates the guest to the host gateway and is not a credential to anythi
 else. Destroying and recreating the VM writes a new one; `up` on an existing VM does
 not rotate it.
 
+Repository mode's GitHub tokens get the same treatment with one more step: `run
+--repository` mints one host-side over the broker's Unix socket (3.8), hands it into the
+guest for the length of that run only - a `0600` file that the guest's git credential
+helper reads, never an argv - and takes it back out before revoking it. The guest never
+reaches the broker, whose only transport is the host's Unix socket and which has no TCP
+listener at all. Installation tokens live one hour, so the token minted for the clone is
+not what publishes: immediately before the push the CLI asks the broker to replace it
+with a fresh one for the same task and repository, and a push that is still refused is
+retried once with another fresh token. The broker mints the replacement first and then
+revokes the superseded token, in one request, and only for a request that presents the
+token it holds: the publish refreshes its own credential, while a second run of the same
+task is refused instead of taking a live run's token. `--task` names a work area, not a
+lock a second run can quietly take over. A revoke that GitHub does not confirm leaves the
+superseded token in the broker's table, so `crew-sandbox down` sweeps it too instead of
+leaving it live until it expires. A held entry is not kept past its credential: once a
+task's token has reached the `expires_at` GitHub returned, the broker treats the entry as
+absent, so an expired credential cannot keep a task id blocked, and `crew-sandbox down`
+is how an operator clears a held token that has not expired. Each token lives one hour.
+
 ### 3.6 Privilege is reduced by construction
 
 The guest's `agent` user has no sudo. The firewall ruleset cannot be read or
@@ -291,6 +321,8 @@ binary, so the gates that run are the gates that were built.
 | 3.6 reduced privilege | `guest`, `root` | sudo unavailable; ruleset not readable, not flushable, not writable; `agent` in no privileged group and in no sudoers rule |
 | 3.7 no host forwarding | `guest` | a guest listener on 0.0.0.0 and on 127.0.0.1 stays off the host |
 | 3.5 broker mints per task | `broker` | a repository outside the allowlist is refused before minting; a minted token sees only its own repository, cannot write the default branch, and stops working after a revoke |
+| 3.2 repository mode mounts nothing | `guest` | with `--repository`: no host mount, the work area is the guest's own disk, and the guest has `git` |
+| 3.5 the push is the only exit | `broker` | the minted token clones over https, pushes `agent/<task>` with git, and the pushed ref points at the commit the clone made |
 | the fleet's tools resolve from the store | `toolchain` | `nix` resolves under `/nix/store`, and the store has no registration errors (a location check, not content integrity) |
 | all of the above, adversarially | `redteam` | seven scripted attacks — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted hooks — each blocked with the evidence printed |
 | Phase 0 the host is configured for it | `headless` | reads back, without changing anything: no idle sleep (machine and disks), restart after a power failure where the hardware exposes it (Apple Silicon does not expose `autorestart`, so the gate reports that line as not applicable), SSH serving with keys only (Remote Login on and the effective configuration free of password sign-in), who the login window signs in and whether FileVault would stop that session starting, that `/etc/kcpassword` is root-owned mode 0600 when automatic sign-in is on and absent when it is off, and that both user agents are loaded under their `org.nixos.*` labels |
@@ -430,7 +462,9 @@ on tmpfs and treating a failed copy as a named tampering failure.
   open. Encrypted ClientHello used to be a third way, hiding the real name behind a
   permitted outer SNI; the handshake is now refused rather than admitted.
 - **The workspace mount is a real widening.** A writable mount lets the guest modify
-  host files. It is read-only by default for that reason.
+  host files. It is read-only by default for that reason. Repository mode exists because
+  a mount is not the only way to get work out, and review - not the mount - is what keeps
+  agent code off this machine.
 - **The broker's authentication is account-deep, not per task.** The socket refuses a
   caller under another account; every process of the broker's own account can still
   mint, which is what the account boundary is worth. A mint is labelled with a task id

@@ -173,6 +173,37 @@ func TestMintSendsTheBareRepositoryNameGitHubTakes(t *testing.T) {
 	}
 }
 
+// One spelling, compared exactly. A bare entry can never match the OWNER/NAME a
+// repository-mode run sends, so the broker refuses it at startup rather than leaving
+// the run to fail with a 403 after the guest has done its work.
+func TestBrokerRefusesAnAllowlistEntryThatIsNotOwnerName(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not on PATH")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p, err := Command(ctx, Config{
+		AppID:      "12345",
+		PrivateKey: testPrivateKey(t),
+		Repos:      []byte("crew-sandbox\n"),
+		Socket:     freeSocket(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Cleanup)
+	var stderr syncBuffer
+	p.Cmd.Stderr = &stderr
+
+	err = p.Cmd.Run()
+	if err == nil {
+		t.Fatalf("the broker started with a bare allowlist entry\n%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "OWNER/NAME") {
+		t.Fatalf("the refusal does not name the required spelling: %s", stderr.String())
+	}
+}
+
 // A fatal rejection must not take the tokens with it. They live only in the broker's
 // memory, so a death that does not revoke leaves credentials nobody can invalidate.
 func TestFatalErrorRevokesTokensBeforeExit(t *testing.T) {
@@ -260,6 +291,311 @@ func TestSignalsRevokeTokensBeforeExit(t *testing.T) {
 	}
 }
 
+// A token GitHub has already expired must not keep its task id blocked. The guard
+// protects a live credential; an entry that outlives the credential it guards turns one
+// run whose teardown never ran into a task id no later run can use.
+func TestALapsedHeldTokenDoesNotBlockItsTask(t *testing.T) {
+	b := startFakeBroker(t, fakeGitHubOptions{expiresAt: "2000-01-01T00:00:00Z"})
+
+	status, first, err := postMint(b.socket, "lapsed", "")
+	if err != nil {
+		t.Fatalf("the first mint: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("the first mint = %d, want 200: %v\n%s", status, first, b.stderr)
+	}
+
+	// A second run presents nothing: it was never given the token the task holds.
+	status, second, err := postMint(b.socket, "lapsed", "")
+	if err != nil {
+		t.Fatalf("the mint for a lapsed task: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("a mint whose held token has expired = %d, want 200: %v\n%s", status, second, b.stderr)
+	}
+	if second["token"] == first["token"] {
+		t.Fatalf("the mint handed back the expired token %v", first["token"])
+	}
+	if held := issuedCount(t, b.socket); held != 1 {
+		t.Fatalf("the broker holds %d tokens for one task, want 1", held)
+	}
+}
+
+// The lapse rule is about the credential, not the repository the request names: a task
+// id whose only token GitHub already expired must not stay blocked when the operator
+// later reuses it for another allowlisted repository.
+func TestALapsedHeldTokenDoesNotBlockItsTaskInAnotherRepository(t *testing.T) {
+	const otherRepo = "aditya-sathish-rao/other"
+	b := startFakeBroker(t, fakeGitHubOptions{
+		expiresAt: "2000-01-01T00:00:00Z",
+		repos:     []string{testRepo, otherRepo},
+	})
+
+	status, first, err := postMintFor(b.socket, "moved", testRepo, "")
+	if err != nil {
+		t.Fatalf("the first mint: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("the first mint = %d, want 200: %v\n%s", status, first, b.stderr)
+	}
+
+	status, second, err := postMintFor(b.socket, "moved", otherRepo, "")
+	if err != nil {
+		t.Fatalf("the mint in another repository: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("a mint in another repository whose held token has expired = %d, want 200: %v\n%s", status, second, b.stderr)
+	}
+	if second["token"] == first["token"] {
+		t.Fatalf("the mint handed back the expired token %v", first["token"])
+	}
+	if held := issuedCount(t, b.socket); held != 1 {
+		t.Fatalf("the broker holds %d tokens for one task, want 1", held)
+	}
+}
+
+// A live token still makes its task one repository, so the request that names another
+// one is refused and told how an operator clears a task id no run is using.
+func TestATaskInAnotherRepositoryIsRefusedWhileItsTokenIsLive(t *testing.T) {
+	const otherRepo = "aditya-sathish-rao/other"
+	b := startFakeBroker(t, fakeGitHubOptions{repos: []string{testRepo, otherRepo}})
+
+	status, first, err := postMintFor(b.socket, "pinned", testRepo, "")
+	if err != nil {
+		t.Fatalf("the first mint: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("the first mint = %d, want 200: %v\n%s", status, first, b.stderr)
+	}
+
+	status, second, err := postMintFor(b.socket, "pinned", otherRepo, "")
+	if err != nil {
+		t.Fatalf("the mint in another repository: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusConflict {
+		t.Fatalf("a mint in another repository while the held token is live = %d, want 409: %v\n%s", status, second, b.stderr)
+	}
+	if message, _ := second["error"].(string); !strings.Contains(message, "crew-sandbox down") {
+		t.Fatalf("the refusal does not name the way to clear a held task: %q", message)
+	}
+	if held := issuedCount(t, b.socket); held != 1 {
+		t.Fatalf("the broker holds %d tokens for one task, want 1", held)
+	}
+}
+
+// One task is one run at a time even when two runs ask in the same instant. The guard
+// was a lookup before the mint, so both requests saw an empty table, both minted, and
+// the second entry overwrote the first: a live token nothing could revoke.
+func TestTwoRunsOfATaskThatAskAtOnceGetOneToken(t *testing.T) {
+	b := startFakeBroker(t, fakeGitHubOptions{mintDelayMs: 500})
+
+	type answer struct {
+		status int
+		body   map[string]any
+		err    error
+	}
+	first := make(chan answer, 1)
+	go func() {
+		status, body, err := postMint(b.socket, "race", "")
+		first <- answer{status: status, body: body, err: err}
+	}()
+	// The first request is inside the mint - the fake has recorded it and is holding the
+	// answer - when the second one arrives.
+	waitForLog(t, b.log, "/access_tokens")
+	secondStatus, second, err := postMint(b.socket, "race", "")
+	if err != nil {
+		t.Fatalf("the second mint: %v\n%s", err, b.stderr)
+	}
+	got := <-first
+	if got.err != nil {
+		t.Fatalf("the first mint: %v\n%s", got.err, b.stderr)
+	}
+
+	if got.status != http.StatusOK || secondStatus != http.StatusConflict {
+		t.Fatalf("two runs of one task at once = [%d %d], want [200 409]\n%s", got.status, secondStatus, b.stderr)
+	}
+	if message, _ := second["error"].(string); !strings.Contains(message, "crew-sandbox down") {
+		t.Fatalf("the refusal does not name the way to clear a held task: %q", message)
+	}
+	logged := readLog(t, b.log)
+	if mints := strings.Count(logged, "/access_tokens"); mints != 1 {
+		t.Fatalf("the broker minted %d tokens for one task, want 1\n%s", mints, logged)
+	}
+	if held := issuedCount(t, b.socket); held != 1 {
+		t.Fatalf("the broker holds %d tokens for one task, want 1", held)
+	}
+
+	// The one token it minted is the one it remembers, so the task's teardown revokes it.
+	token, _ := got.body["token"].(string)
+	if token == "" {
+		t.Fatalf("the mint returned no token: %v", got.body)
+	}
+	request, err := http.NewRequest(http.MethodDelete, brokerURL()+"/token/race", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := clientOn(b.socket).Do(request)
+	if err != nil {
+		t.Fatalf("revoke: %v\n%s", err, b.stderr)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke = %d, want 204\n%s", response.StatusCode, b.stderr)
+	}
+	logged = readLog(t, b.log)
+	if revokes := strings.Count(logged, "DELETE https://api.github.com/installation/token"); revokes != 1 {
+		t.Fatalf("the teardown revoked %d tokens, want the one it minted\n%s", revokes, logged)
+	}
+}
+
+// A mint that fails must not leave the task reserved: the run never got a token, so a
+// later run of that task has to be able to ask again.
+func TestAFailedMintDoesNotLeaveTheTaskReserved(t *testing.T) {
+	b := startFakeBroker(t, fakeGitHubOptions{failFirstMint: true})
+
+	status, first, err := postMint(b.socket, "failed-mint", "")
+	if err != nil {
+		t.Fatalf("the failing mint: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusBadGateway {
+		t.Fatalf("a mint GitHub refuses = %d, want 502: %v\n%s", status, first, b.stderr)
+	}
+
+	status, second, err := postMint(b.socket, "failed-mint", "")
+	if err != nil {
+		t.Fatalf("the mint after a failed one: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("a mint after a failed one = %d, want 200: %v\n%s", status, second, b.stderr)
+	}
+	if held := issuedCount(t, b.socket); held != 1 {
+		t.Fatalf("the broker holds %d tokens after one failed and one good mint, want 1", held)
+	}
+}
+
+// A revoke that arrives while a mint for the same task is in flight has to answer at
+// once - a teardown cannot wait minutes on a GitHub call it did not start - and the
+// token that mint produces must be revoked, because nobody else ever learns it.
+func TestRevokingATaskMidMintDoesNotWaitAndLeavesNoLiveToken(t *testing.T) {
+	b := startFakeBroker(t, fakeGitHubOptions{mintDelayMs: 2000})
+
+	type answer struct {
+		status int
+		body   map[string]any
+		err    error
+	}
+	minting := make(chan answer, 1)
+	go func() {
+		status, body, err := postMint(b.socket, "abandoned", "")
+		minting <- answer{status: status, body: body, err: err}
+	}()
+	waitForLog(t, b.log, "/access_tokens")
+
+	request, err := http.NewRequest(http.MethodDelete, brokerURL()+"/token/abandoned", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	response, err := clientOn(b.socket).Do(request)
+	if err != nil {
+		t.Fatalf("the revoke: %v\n%s", err, b.stderr)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("the revoke = %d, want 204\n%s", response.StatusCode, b.stderr)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("the revoke waited %s for a mint it did not start", elapsed)
+	}
+	if held := issuedCount(t, b.socket); held != 0 {
+		t.Fatalf("the broker still holds %d tokens for a task it revoked", held)
+	}
+	select {
+	case got := <-minting:
+		t.Fatalf("the mint settled before the revoke could be observed: %+v", got)
+	default:
+	}
+
+	got := <-minting
+	if got.err != nil {
+		t.Fatalf("the mint: %v\n%s", got.err, b.stderr)
+	}
+	if got.status != http.StatusConflict {
+		t.Fatalf("a mint whose task was revoked = %d, want 409: %v\n%s", got.status, got.body, b.stderr)
+	}
+	logged := readLog(t, b.log)
+	if revokes := strings.Count(logged, "DELETE https://api.github.com/installation/token"); revokes != 1 {
+		t.Fatalf("the abandoned token was revoked %d times, want 1\n%s", revokes, logged)
+	}
+
+	// The task is mintable again, which it would not be if the reservation survived.
+	status, body, err := postMint(b.socket, "abandoned", "")
+	if err != nil {
+		t.Fatalf("the mint after an abandoned one: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("a mint after an abandoned one = %d, want 200: %v\n%s", status, body, b.stderr)
+	}
+}
+
+// Two replacements for one task must not both mint. The second - a second run presenting
+// the token, or the same run retrying a request that timed out - is refused while the
+// first is in flight, because two mints would leave one live credential in no table.
+func TestAReplacementInFlightRefusesASecondReplacement(t *testing.T) {
+	b := startFakeBroker(t, fakeGitHubOptions{mintDelayMs: 2000, mintDelayFrom: 2})
+
+	status, first, err := postMint(b.socket, "replace-race", "")
+	if err != nil {
+		t.Fatalf("the first mint: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("the first mint = %d, want 200: %v\n%s", status, first, b.stderr)
+	}
+	held, _ := first["token"].(string)
+	if held == "" {
+		t.Fatalf("the first mint returned no token: %v", first)
+	}
+
+	type answer struct {
+		status int
+		body   map[string]any
+		err    error
+	}
+	replacing := make(chan answer, 1)
+	go func() {
+		status, body, err := postMint(b.socket, "replace-race", held)
+		replacing <- answer{status: status, body: body, err: err}
+	}()
+	// The replacement is inside its mint when the second request arrives.
+	waitForLogCount(t, b.log, "/access_tokens", 2)
+
+	status, second, err := postMint(b.socket, "replace-race", held)
+	if err != nil {
+		t.Fatalf("the second replacement: %v\n%s", err, b.stderr)
+	}
+	if status != http.StatusConflict {
+		t.Fatalf("a replacement while one is in flight = %d, want 409: %v\n%s", status, second, b.stderr)
+	}
+
+	got := <-replacing
+	if got.err != nil {
+		t.Fatalf("the replacement: %v\n%s", got.err, b.stderr)
+	}
+	if got.status != http.StatusOK {
+		t.Fatalf("the replacement = %d, want 200: %v\n%s", got.status, got.body, b.stderr)
+	}
+	logged := readLog(t, b.log)
+	if mints := strings.Count(logged, "/access_tokens"); mints != 2 {
+		t.Fatalf("the broker minted %d tokens for one task, want 2\n%s", mints, logged)
+	}
+	if revokes := strings.Count(logged, "DELETE https://api.github.com/installation/token"); revokes != 1 {
+		t.Fatalf("the replacement revoked %d tokens, want the one it superseded\n%s", revokes, logged)
+	}
+	if count := issuedCount(t, b.socket); count != 1 {
+		t.Fatalf("the broker holds %d tokens for one task, want 1", count)
+	}
+}
+
 // The cap is what stops a dying broker from living forever on a GitHub call that never
 // answers. Without it this test never returns.
 func TestFatalErrorExitsWhenTheRevokeHangs(t *testing.T) {
@@ -309,6 +645,21 @@ type fakeGitHubOptions struct {
 	// hangRevoke makes the revoke never settle, so the test can prove the broker's own
 	// cap ends the process rather than waiting on GitHub forever.
 	hangRevoke bool
+	// expiresAt is the expiry every mint reports, so a test can hand the broker a
+	// credential GitHub has already expired.
+	expiresAt string
+	// mintDelayMs holds the mint open, so a second request for the same task arrives
+	// while the first is waiting on GitHub.
+	mintDelayMs int
+	// mintDelayFrom is the first mint the delay applies to, one-based, so a test can
+	// leave the mint that sets up its state instant and delay only the one it races.
+	mintDelayFrom int
+	// failFirstMint refuses the first mint, so a test can watch the broker give up a
+	// reservation it never filled.
+	failFirstMint bool
+	// repos is the allowlist the broker reads, so a test can give it a second
+	// repository. Empty means testRepo alone.
+	repos []string
 }
 
 // startFakeBroker launches the broker with the fake GitHub preloaded.
@@ -330,9 +681,25 @@ func startFakeBroker(t *testing.T, opts fakeGitHubOptions) *fakeBroker {
 	if opts.hangRevoke {
 		t.Setenv("CREW_TEST_GITHUB_HANG", "1")
 	}
+	if opts.expiresAt != "" {
+		t.Setenv("CREW_TEST_GITHUB_EXPIRES", opts.expiresAt)
+	}
+	if opts.mintDelayMs > 0 {
+		t.Setenv("CREW_TEST_GITHUB_MINT_DELAY_MS", strconv.Itoa(opts.mintDelayMs))
+	}
+	if opts.mintDelayFrom > 0 {
+		t.Setenv("CREW_TEST_GITHUB_MINT_DELAY_FROM", strconv.Itoa(opts.mintDelayFrom))
+	}
+	if opts.failFirstMint {
+		t.Setenv("CREW_TEST_GITHUB_FAIL_FIRST_MINT", "1")
+	}
 
 	socket := freeSocket(t)
-	p, stderr := startBroker(t, socket, "--import="+harness)
+	repos := opts.repos
+	if len(repos) == 0 {
+		repos = []string{testRepo}
+	}
+	p, stderr := startBrokerWithRepos(t, socket, repos, "--import="+harness)
 	return &fakeBroker{process: p, stderr: stderr, log: logPath, socket: socket}
 }
 
@@ -347,10 +714,17 @@ func startFatalBroker(t *testing.T, hang string) *fakeBroker {
 // nodeFlags are spliced in ahead of the script. It returns the process and its stderr.
 func startBroker(t *testing.T, socket string, nodeFlags ...string) (*Process, *syncBuffer) {
 	t.Helper()
+	return startBrokerWithRepos(t, socket, []string{testRepo}, nodeFlags...)
+}
+
+// startBrokerWithRepos is startBroker for a test that needs more than the one
+// repository the broker is usually allowlisted for.
+func startBrokerWithRepos(t *testing.T, socket string, repos []string, nodeFlags ...string) (*Process, *syncBuffer) {
+	t.Helper()
 	p, err := Command(context.Background(), Config{
 		AppID:          "12345",
 		PrivateKey:     testPrivateKey(t),
-		Repos:          []byte("aditya-sathish-rao/crew-sandbox\n"),
+		Repos:          []byte(strings.Join(repos, "\n") + "\n"),
 		Socket:         socket,
 		InstallationID: "999",
 	})
@@ -377,12 +751,15 @@ func startBroker(t *testing.T, socket string, nodeFlags ...string) (*Process, *s
 	return p, &stderr
 }
 
+// testRepo is the one repository the broker under test is allowlisted for.
+const testRepo = "aditya-sathish-rao/crew-sandbox"
+
 // mint asks the broker for one token. A fatal-path test only needs the broker to be
 // holding a token it must revoke on the way out.
 func mint(t *testing.T, socket, task string) {
 	t.Helper()
 	body := strings.NewReader(
-		fmt.Sprintf(`{"task":%q,"repo":"aditya-sathish-rao/crew-sandbox"}`, task),
+		fmt.Sprintf(`{"task":%q,"repo":%q}`, task, testRepo),
 	)
 	response, err := clientOn(socket).Post(brokerURL()+"/token", "application/json", body)
 	if err != nil {
@@ -393,6 +770,73 @@ func mint(t *testing.T, socket, task string) {
 		payload, _ := io.ReadAll(io.LimitReader(response.Body, 512))
 		t.Fatalf("mint %s = %d: %s", task, response.StatusCode, payload)
 	}
+}
+
+// postMint is one POST /token with the broker's answer decoded, for tests that assert
+// on the status rather than only that the mint succeeded.
+func postMint(socket, task, supersedes string) (int, map[string]any, error) {
+	return postMintFor(socket, task, testRepo, supersedes)
+}
+
+// postMintFor is postMint for a test that names a repository other than testRepo.
+func postMintFor(socket, task, repo, supersedes string) (int, map[string]any, error) {
+	body := fmt.Sprintf(`{"task":%q,"repo":%q`, task, repo)
+	if supersedes != "" {
+		body += fmt.Sprintf(`,"supersedes":%q`, supersedes)
+	}
+	body += "}"
+	response, err := clientOn(socket).Post(
+		brokerURL()+"/token",
+		"application/json",
+		strings.NewReader(body),
+	)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer response.Body.Close()
+	var payload map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+		return response.StatusCode, nil, err
+	}
+	return response.StatusCode, payload, nil
+}
+
+// issuedCount is what the broker reports holding, which is the number of live tokens.
+func issuedCount(t *testing.T, socket string) int {
+	t.Helper()
+	response, err := clientOn(socket).Get(brokerURL() + "/health")
+	if err != nil {
+		t.Fatalf("health: %v", err)
+	}
+	defer response.Body.Close()
+	var health struct {
+		Issued int `json:"issued"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&health); err != nil {
+		t.Fatalf("health: %v", err)
+	}
+	return health.Issued
+}
+
+// waitForLog waits until the fake GitHub has recorded a line containing substr, so a
+// test can act while the broker is inside a request rather than racing it.
+func waitForLog(t *testing.T, path, substr string) {
+	t.Helper()
+	waitForLogCount(t, path, substr, 1)
+}
+
+// waitForLogCount is waitForLog for the nth occurrence, so a test can tell which of two
+// requests the broker is inside.
+func waitForLogCount(t *testing.T, path, substr string, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if body, err := os.ReadFile(path); err == nil && strings.Count(string(body), substr) >= n {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("the fake GitHub never recorded %d occurrences of %q", n, substr)
 }
 
 // rawStatus writes bytes straight to a socket, so a request Go's client would refuse

@@ -30,6 +30,24 @@ const hangRevoke = process.env.CREW_TEST_GITHUB_HANG === "1";
 // stay up until the signal, not to be taken out by an injected rejection first.
 const rejectOnMint = process.env.CREW_TEST_GITHUB_REJECT_ON_MINT === "1";
 
+// CREW_TEST_GITHUB_EXPIRES is the expiry every mint reports, so a test can hand the
+// broker a token GitHub has already expired and watch what it does with the entry.
+const expiresAt =
+  process.env.CREW_TEST_GITHUB_EXPIRES ?? "2030-01-01T00:00:00Z";
+
+// CREW_TEST_GITHUB_MINT_DELAY_MS holds the mint open, so a second request for the same
+// task arrives while the first is still waiting on GitHub: the window a reservation
+// exists to close. CREW_TEST_GITHUB_MINT_DELAY_FROM is the first mint the delay applies
+// to, so a test can leave the mint it does not want to race instant.
+const mintDelayMs = Number(process.env.CREW_TEST_GITHUB_MINT_DELAY_MS ?? 0);
+const mintDelayFrom = Number(process.env.CREW_TEST_GITHUB_MINT_DELAY_FROM ?? 1);
+
+// CREW_TEST_GITHUB_FAIL_FIRST_MINT refuses the first mint, so a test can watch the
+// broker give up a reservation it never filled.
+const failFirstMint = process.env.CREW_TEST_GITHUB_FAIL_FIRST_MINT === "1";
+
+let mints = 0;
+
 const record = (line) => fs.appendFileSync(log(), `${line}\n`);
 
 const json = (payload, status = 200) =>
@@ -98,10 +116,15 @@ globalThis.fetch = async (url, options = {}) => {
         Promise.reject(new Error("injected unhandled rejection"));
       }, 50);
     }
-    return json(
-      { token: "ghs_injected", expires_at: "2030-01-01T00:00:00Z" },
-      201,
-    );
+    mints += 1;
+    if (failFirstMint && mints === 1) {
+      return json({ message: "injected mint failure" }, 500);
+    }
+    const minted = { token: `ghs_injected_${mints}`, expires_at: expiresAt };
+    if (mintDelayMs > 0 && mints >= mintDelayFrom) {
+      await new Promise((resolve) => setTimeout(resolve, mintDelayMs));
+    }
+    return json(minted, 201);
   }
   if (method === "DELETE") return new Response(null, { status: 204 });
   return json({});

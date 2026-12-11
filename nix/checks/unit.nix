@@ -4,6 +4,7 @@
 {
   lib,
   buildGoModule,
+  git,
   lima,
   nodejs,
 }:
@@ -13,6 +14,10 @@ buildGoModule {
   src = lib.cleanSource ../..;
   vendorHash = null;
   nativeBuildInputs = [
+    # The repository-mode tests run the guest's git scripts against a real repository,
+    # so the sandbox needs a real git. Without it those tests skip and the scripts that
+    # decide what leaves the guest go unproven.
+    git
     lima
     nodejs
   ];

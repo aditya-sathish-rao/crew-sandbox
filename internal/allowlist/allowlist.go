@@ -26,8 +26,9 @@ import (
 var Egress []byte
 
 // Repos is the example repository allowlist the broker enforces when the operator
-// supplies none. A token is minted only for a repository named here. A `#` starts
-// a comment.
+// supplies none. A token is minted only for a repository named here, spelled
+// OWNER/NAME and compared exactly. A `#` starts a comment. The single entry is a
+// placeholder: an operator copies this file and passes their own with --repos-allow.
 //
 //go:embed repos-allow.example
 var Repos []byte

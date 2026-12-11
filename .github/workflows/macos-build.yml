@@ -1,0 +1,45 @@
+name: macos-build
+
+# Best-effort macOS build. Deliberately NOT a required check.
+#
+# This is the only place the operator binary that ships to a Mac is ever
+# compiled, and that artefact is the one this repository exists to deliver, so a
+# green PR must not imply a broken macOS build.
+#
+# It is not required because macOS arm64 hosted capacity is scarce: a queued job
+# can sit for a long time and then be cancelled before any step runs, which
+# leaves the change with no verdict at all. Making this job required would let
+# that scarcity block a merge. The required check set is
+# `.github/workflows/ci.yml` on aarch64 Linux, which covers the portable checks
+# and the text-producing evaluations. When this job does not run, or is
+# cancelled, the absence is a known gap in coverage - not a pass.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-build-${{ github.ref }}
+  # A superseded pull-request build has nothing left to prove. A superseded run
+  # on main is the only record that commit was built on macOS, so it is allowed
+  # to finish rather than being dropped by the next push.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: build the operator binary (aarch64-darwin)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: build the operator binary
+        run: nix build .#crew-sandbox --no-link -L

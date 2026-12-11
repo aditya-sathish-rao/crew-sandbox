@@ -9,13 +9,13 @@ observe. The rest are the assertions.
 
 | Phase | Script | Runs as | Invariant |
 | --- | --- | --- | --- |
-| `guest` | `guest.sh` | `agent` in the guest | no host mount, default-deny egress, no sudo, no readable firewall |
+| `guest` | `guest.sh` | `agent` in the guest | no host mount, default-deny egress, no sudo, no readable firewall; with `--repository`, also that the work area is the guest's own disk and `git` is present |
 | `guest` | `check.sh` (host side) | the host | a guest listener never reaches the host's loopback; `crew-sandbox run` executes what it is given as `agent`, not as the Lima user |
 | `root` | `root.sh` | root in the guest | the ruleset, sudoers, the gate directory, no reachable port for the broker |
 | `toolchain` | `toolchain.sh` | `agent`, login shell | the tools named by `--expected-tools` resolve under `/nix/store` (location only); the store has no registration errors |
 | `proxy` | `proxy.sh` | `agent` in the guest | the allowlist names hosts; SNI and `Host` cannot be retargeted |
 | `model` | `model.sh` | `agent` in the guest | no credential in the guest; the gateway holds the key |
-| `broker` | `broker.sh` | the host | a token is minted per task, sees one repository, and is refused the default branch |
+| `broker` | `broker.sh` | the host | the allowlist is spelled OWNER/NAME and compared exactly; a token is minted per task, a second run cannot mint another for the same task, the run that holds it can replace it and the superseded token stops working, it sees one repository, is refused the default branch, and clones and pushes an agent branch with git |
 | `headless` | `headless.sh` | the host | what the machine is set to: no idle sleep, restart after a power failure where the hardware exposes it (reported as `N/A` on Apple Silicon), SSH serving with keys only (Remote Login on and the effective configuration free of password sign-in), automatic sign-in with FileVault and its stored password, and both agents loaded under their `org.nixos.*` labels |
 
 The gate is told what it cannot know. None of this is a property of this repository, so
@@ -28,10 +28,14 @@ The gate is told what it cannot know. None of this is a property of this reposit
 | the vault secret holding the model key | `--model-key-env NAME` | `model` |
 | the GitHub App ID | `--app-id ID` | `broker` |
 | a repository the App is installed on (not the one being minted) | `--other-repo OWNER/NAME` | `broker` |
-| the allowlists | `--egress-allow FILE`, `--repos-allow FILE` | `proxy`, `model`, `broker` |
+| the repository allowlist, one OWNER/NAME per line | `--repos-allow FILE` | `broker` |
+| the egress allowlist | `--egress-allow FILE` | `proxy`, `model` |
+| the repository the guest cloned, for repository mode | `--repository OWNER/NAME` | `guest` |
 
 A phase whose input is missing fails with the reason rather than passing over an
-assertion it could not make. `broker-ruleset.json` is the ruleset the broker gate
+assertion it could not make. `broker` needs its own `--repos-allow` file: the embedded
+example names a placeholder repository, and the broker refuses an allowlist whose
+entries are not spelled OWNER/NAME. `broker-ruleset.json` is the ruleset the broker gate
 expects on the default branch; it is applied by hand, once per repository.
 
 `headless` is the one gate whose subject is the host rather than the guest, so it needs no

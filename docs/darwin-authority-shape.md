@@ -48,7 +48,7 @@ that gap has consequences below.
   keeps serving egress. The boundary looks up while the gateway is off.
 - **Evidence** — inferred. Never run as root.
 
-`nix/modules/darwin.nix:7-30` · `cmd/crew-sandbox/main.go:396-402`
+`nix/modules/darwin.nix:7-30` · `cmd/crew-sandbox/main.go` (`cmdProxy`)
 
 ### B · User LaunchAgent
 
@@ -74,8 +74,9 @@ The supervisor is a child of the shell that asked for work.
   leaves `down` with nothing to revoke.
 - **Evidence** — measured as a gate-only pattern.
 
-`internal/broker/broker.mjs:177,266` · `cmd/crew-sandbox/main.go:251-256` ·
-`verify/gates/check.sh:379-395`
+`internal/broker/broker.mjs` (`mint`, the `/revoke-all` handler) ·
+`cmd/crew-sandbox/main.go` (`cmdDown`) · `verify/gates/check.sh`
+(`start_keyless_proxy`)
 
 ## Scorecard
 
@@ -100,8 +101,9 @@ says why. The proxy does the opposite: it prints one line and runs on without a 
 still serving egress. A daemon that loses the key at boot therefore produces the worst pair: a
 boundary that reports healthy while the model is off.
 
-`internal/broker/broker.mjs:22-27` · `internal/proxy/proxy.mjs:47,235` ·
-`cmd/crew-sandbox/main.go:399`
+`internal/broker/broker.mjs` (the startup `GITHUB_APP_PRIVATE_KEY` check) ·
+`internal/proxy/proxy.mjs:47,235` ·
+`cmd/crew-sandbox/main.go` (`cmdProxy`)
 
 ### 2. Revocation is custody of a process, not of a host
 
@@ -111,7 +113,8 @@ revoke. It calls the running broker and reports "no token broker is running; no 
 revoke" when there is none. An on-demand broker that exits between requests therefore breaks
 the one lifecycle guarantee the security model leans on.
 
-`internal/broker/broker.mjs:177,266` · `cmd/crew-sandbox/main.go:253-254` · `SECURITY.md` §3.5
+`internal/broker/broker.mjs` (`mint`, the `/revoke-all` handler) ·
+`cmd/crew-sandbox/main.go` (`cmdDown`) · `SECURITY.md` §3.5
 
 ## The evidence gap worth closing
 

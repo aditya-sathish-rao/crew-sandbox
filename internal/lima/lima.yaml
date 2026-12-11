@@ -71,9 +71,18 @@ provision:
       # Egress is open for this step only; the last block below closes it for good.
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
-      apt-get install -y --no-install-recommends nftables curl dnsutils
+      # git is what repository mode clones with; ca-certificates is what makes its
+      # https fetch verifiable. dnsutils is the gate's resolver probe.
+      apt-get install -y --no-install-recommends nftables curl dnsutils git ca-certificates
 
       id -u agent >/dev/null 2>&1 || useradd --create-home --shell /bin/bash agent
+
+      # A commit needs an identity, and repository mode's workflow is "work and commit
+      # in the clone". This is a guest-wide default so a commit does not fail before
+      # anyone configured one; it attributes nothing, and it never reaches the host.
+      printf '[user]\n\tname = crew agent\n\temail = agent@crew-sandbox.invalid\n' \
+        >/etc/gitconfig
+      chmod 0644 /etc/gitconfig
 
       # Single-user Nix for the agent user: no daemon, no root needed afterwards.
       # That makes the store agent-owned and tamperable from inside the boundary;
