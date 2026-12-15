@@ -379,7 +379,9 @@ func (g Guest) Stop() error {
 }
 
 // Destroy deletes the instance and its disk. It is the only operation that
-// discards guest state, so it is never called implicitly.
+// discards guest state, and it has two callers: `crew-sandbox destroy`, and a
+// repository-mode run in cmd/crew-sandbox, which destroys a guest that holds another
+// repository before it hands over a fresh credential, and warns first.
 func (g Guest) Destroy() error {
 	_, err := g.run("delete", "--force", g.Name)
 	return err

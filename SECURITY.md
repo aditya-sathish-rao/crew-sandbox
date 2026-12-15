@@ -325,9 +325,10 @@ Two stopgaps close it, and neither changes the token path or the broker's rules:
 
 - `run`, `down` and `destroy` take an exclusive `flock(2)` on
   `<config dir>/crew-sandbox/guest-<hex-encoded name>.lock` before they touch the guest,
-  and refuse rather than wait. The lock is a descriptor, not a file: the kernel releases it when the
-  holder exits for any reason, including SIGKILL, so a crashed run leaves no stale lock to
-  recover by hand and no timeout to guess at. A leftover lock file gates nothing.
+  and refuse rather than wait. The lock is a descriptor, not a file: the kernel
+  releases it when the holder exits for any reason, including SIGKILL, so a crashed run
+  leaves no stale lock to recover by hand and no timeout to guess at. A leftover lock
+  file gates nothing.
 - A repository-mode run destroys the guest before it installs the run's credential,
   whenever the repository the guest holds is not the one the run is for. The host keeps
   which repository the guest's disk belongs to, keyed by instance name
