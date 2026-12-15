@@ -2,6 +2,8 @@ package lima
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -50,6 +52,31 @@ func TestStartRefusesWritableMountWhenReadOnlyRequested(t *testing.T) {
 	}
 	if err := g.Start(); !errors.Is(err, ErrMountsNotApplied) {
 		t.Fatalf("got %v, want ErrMountsNotApplied", err)
+	}
+}
+
+// TestStatusDoesNotReadAListFailureAsAMissingInstance holds the difference between "I
+// could not ask Lima" and "the instance is not there". A caller that decides whether to
+// discard a disk on that answer has to fail closed: reading a failed list as a missing
+// instance skips the discard for a guest that is still there.
+func TestStatusDoesNotReadAListFailureAsAMissingInstance(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "limactl")
+	script := `#!/bin/sh
+case "$1" in
+  list) echo 'limactl list: permission denied' >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g := Guest{Name: "crew-test", Limactl: binary}
+	if _, err := g.Status(); err == nil {
+		t.Fatal("Status reported a missing instance after limactl list failed")
+	}
+	if err := g.Start(); err == nil {
+		t.Fatal("Start created a guest after limactl list failed")
 	}
 }
 

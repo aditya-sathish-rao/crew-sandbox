@@ -249,9 +249,6 @@ func TestTheGuestIsDestroyedWhenTheRepositoryChanges(t *testing.T) {
 	if destroys := env.vm.count(t, guest); destroys != 0 {
 		t.Fatalf("the first run destroyed a guest that did not exist: %d destroys", destroys)
 	}
-	if held := strings.TrimSpace(env.guestFile(t, ".crew/.repository")); held != "acme/widget" {
-		t.Fatalf("the guest records %q, want acme/widget", held)
-	}
 
 	// The same repository again: the guest survives, with the first run's disk intact.
 	if err := env.runTask(t, "acme/widget", "task-2", "true"); err != nil {
@@ -275,9 +272,6 @@ func TestTheGuestIsDestroyedWhenTheRepositoryChanges(t *testing.T) {
 	if env.guestFile(t, "first-run") != "" {
 		t.Fatal("state from the guest that held acme/widget survived into acme/other's run")
 	}
-	if held := strings.TrimSpace(env.guestFile(t, ".crew/.repository")); held != "acme/other" {
-		t.Fatalf("the guest records %q, want acme/other", held)
-	}
 
 	// And nothing else was destroyed: the repository is already the one the guest holds,
 	// so a run of it does not pay for a create, a boot and a provision again.
@@ -286,6 +280,35 @@ func TestTheGuestIsDestroyedWhenTheRepositoryChanges(t *testing.T) {
 	}
 	if destroys := env.vm.count(t, guest); destroys != 1 {
 		t.Fatalf("a repeat run of the repository the guest holds destroyed it: %d destroys", destroys)
+	}
+}
+
+// TestADiscardedStoppedGuestIsNotBooted covers what the destroy step costs when the
+// guest is stopped: the host knows which repository it holds, so it can be deleted
+// without starting it, and `down` then a run for another repository pays one boot rather
+// than two.
+func TestADiscardedStoppedGuestIsNotBooted(t *testing.T) {
+	env := newGateEnv(t, "acme/widget", "acme/other")
+	const started = "start --tty=false crew-sandbox"
+
+	if err := env.runTask(t, "acme/widget", "task-1", "true"); err != nil {
+		t.Fatalf("the first run: %v", err)
+	}
+	if err := run([]string{"down", "--broker-socket", filepath.Join(t.TempDir(), "absent.sock")}); err != nil {
+		t.Fatalf("down: %v", err)
+	}
+	before := env.vm.count(t, started)
+
+	if err := env.runTask(t, "acme/other", "task-2", "true"); err != nil {
+		t.Fatalf("the run for another repository: %v", err)
+	}
+	if boots := env.vm.count(t, started) - before; boots != 1 {
+		t.Fatalf("a run for another repository against a stopped guest booted %d times, want once:\n%s",
+			boots, env.vm.invocations(t))
+	}
+	if destroys := env.vm.count(t, "delete --force crew-sandbox"); destroys != 1 {
+		t.Fatalf("the stopped guest that held another repository was destroyed %d times, want once:\n%s",
+			destroys, env.vm.invocations(t))
 	}
 }
 

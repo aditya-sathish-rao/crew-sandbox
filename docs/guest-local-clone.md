@@ -156,10 +156,13 @@ out and commits it, because the guest holds no credential between runs.
 - **What happens to the guest between runs?** It survives a repeat run of the same
   repository and is destroyed and re-created when the repository changes (SECURITY.md 3.9),
   so a clone, a background process or a git config one task left cannot meet the next task's
-  token across repositories. A run also holds an exclusive lock on the guest while it is
-  resident, so two tasks cannot be resident at once, and a crashed run cannot leave the
-  lock held. A repository change costs a create, a boot and a provision, measured at about
-  two and a half minutes on one host; a repeat run of the same repository costs nothing.
+  token across repositories. Which repository the guest holds is recorded on the host, not
+  by the guest, so a task cannot forge it, and a stopped guest that holds another
+  repository is discarded without being booted first. A run also holds an exclusive lock
+  on the guest while it is resident, so two tasks cannot be resident at once, and a crashed
+  run cannot leave the lock held. A repository change costs a create, a boot and a
+  provision, measured at about two and a half minutes on one host, including when the guest
+  it discards was stopped; a repeat run of the same repository costs nothing.
 - **Multi-repository tasks?** Refused, naming the refusal: one token, one repository,
   one branch. A second `--repository` (or a comma-separated list) fails at the CLI
   boundary, before the broker is asked for anything.

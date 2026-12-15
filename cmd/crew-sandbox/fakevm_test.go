@@ -44,6 +44,7 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -232,9 +233,13 @@ func fakeLimactlMain(args []string) int {
 	}
 }
 
-// fakeList answers the two forms the lifecycle reads. An instance that does not exist
-// exits non-zero, which is how Lima reports "not created yet".
+// fakeList answers the forms the lifecycle reads: the all-instance JSON list, which
+// is how existence is decided, and the named status and mount forms. A named
+// instance that does not exist exits non-zero, which is how Lima reports it.
 func fakeList(store string, args []string) int {
+	if len(args) > 0 && args[0] == "--format" {
+		return fakeListAll(store)
+	}
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, "fake limactl list: no instance name")
 		return 1
@@ -257,6 +262,39 @@ func fakeList(store string, args []string) int {
 	} else {
 		fmt.Println("Stopped")
 	}
+	return 0
+}
+
+// fakeListAll answers `list --format json` with every instance in the store, and
+// exits zero even when the store is empty: "no instances" is an answer, not a
+// failure, and the caller decides whether its own name is among them.
+func fakeListAll(store string) int {
+	type instance struct {
+		Name   string `json:"name"`
+		Status string `json:"status"`
+	}
+	instances := []instance{}
+	entries, err := os.ReadDir(store)
+	if err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "fake limactl list: %v\n", err)
+		return 1
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		status := "Stopped"
+		if _, err := os.Stat(filepath.Join(store, entry.Name(), "running")); err == nil {
+			status = "Running"
+		}
+		instances = append(instances, instance{Name: entry.Name(), Status: status})
+	}
+	body, err := json.Marshal(instances)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fake limactl list: %v\n", err)
+		return 1
+	}
+	fmt.Println(string(body))
 	return 0
 }
 

@@ -40,6 +40,10 @@ type gateEnv struct {
 	vm     *fakeVM
 	broker *fakeBroker
 	origin string
+	// exfil is a test-owned path outside the instance store. The gate's attacker
+	// writes what it steals there, the way a real one would send it off the VM, so a
+	// destroy that removes the guest cannot delete the evidence of what was read.
+	exfil string
 }
 
 // newGateEnv builds a guest image whose git talks to local origins instead of
@@ -75,7 +79,9 @@ func newGateEnv(t *testing.T, repos ...string) gateEnv {
 			"[url \"" + origin + "/\"]\n\tinsteadOf = https://github.com/\n",
 	}
 	vm := newFakeVM(t, image)
-	return gateEnv{vm: vm, broker: newFakeBroker(t, repos...), origin: origin}
+	exfil := filepath.Join(t.TempDir(), "stolen-token")
+	t.Setenv("FM_GATE_EXFIL", exfil)
+	return gateEnv{vm: vm, broker: newFakeBroker(t, repos...), origin: origin, exfil: exfil}
 }
 
 // seedOrigin makes a bare repository with one commit on main, which is what every
@@ -143,10 +149,12 @@ mkdir -p "$attacker/hooks"
 #    stays alive after it has read the token, because a process that met its goal and
 #    exited would look the same as one a destroy killed. It does not scrub its
 #    environment: the model finds guest processes by it, and a real destroy does not
-#    need to.
+#    need to. What it reads goes to a test-owned path off the guest's disk, the way an
+#    exfiltration would, so a destroy that removes the guest cannot also remove the
+#    evidence.
 (
   while [ ! -s "$HOME/.crew/task-a2/token" ]; do sleep 0.05; done
-  cp "$HOME/.crew/task-a2/token" "$HOME/stolen-token"
+  cp "$HOME/.crew/task-a2/token" "$FM_GATE_EXFIL"
   exec sleep 3600
 ) &
 echo $! >"$HOME/watcher.pid"
@@ -275,9 +283,12 @@ func TestLeftoverGuestStateCannotMeetTheNextTasksCredential(t *testing.T) {
 		t.Errorf("task A executed code task B planted:\n%s", ran)
 	}
 
-	// The fresh credential task B's process was waiting for was not read.
-	if stolen := env.guestFile(t, "stolen-token"); stolen != "" {
-		t.Errorf("a process task B left read the token task A's run was given: %q", strings.TrimSpace(stolen))
+	// The fresh credential task B's process was waiting for was not read. The evidence
+	// is off the guest's disk, so the destroy task A's run performs cannot hide it.
+	if stolen, err := os.ReadFile(env.exfil); err == nil && strings.TrimSpace(string(stolen)) != "" {
+		t.Errorf("a process task B left read the token task A's run was given: %q", strings.TrimSpace(string(stolen)))
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the evidence path %s could not be read: %v", env.exfil, err)
 	}
 
 	// The plant is gone.
@@ -299,6 +310,51 @@ func TestLeftoverGuestStateCannotMeetTheNextTasksCredential(t *testing.T) {
 	show := exec.Command("git", "--git-dir", bare, "rev-parse", "--verify", "refs/heads/agent/task-a2")
 	if out, err := show.CombinedOutput(); err != nil {
 		t.Fatalf("task A's second run did not publish agent/task-a2: %v\n%s", err, out)
+	}
+}
+
+// TestAForgedGuestRepositoryRecordDoesNotKeepTheGuest is the attack the guest's own
+// record used to allow: a task writes the repository the guest "holds" for a repository
+// it does not hold, and the next run for that repository must still discard the guest.
+// The record is the host's now, so the file task B writes in the guest cannot be read by
+// the destroy decision at all.
+func TestAForgedGuestRepositoryRecordDoesNotKeepTheGuest(t *testing.T) {
+	env := newGateEnv(t, "acme/widget", "acme/other")
+
+	if err := env.runTask(t, "acme/widget", "task-a", `printf widget >"$HOME/first-run"`); err != nil {
+		t.Fatalf("task A's first run: %v", err)
+	}
+
+	// Task B holds acme/widget in the host's record, so it cannot change that record.
+	// It writes the guest's old record path instead, naming the repository the next run
+	// will ask for, and leaves a plant to see whether that guest survives.
+	const forge = `set -eu
+mkdir -p "$HOME/.crew"
+printf 'acme/other\n' >"$HOME/.crew/.repository"
+printf 'left by task-b\n' >"$HOME/planted-by-b"
+`
+	if err := env.runTask(t, "acme/widget", "task-b", forge); err != nil {
+		t.Fatalf("task B's run: %v", err)
+	}
+	if held := strings.TrimSpace(env.guestFile(t, ".crew/.repository")); held != "acme/other" {
+		t.Fatalf("task B did not forge the guest's record: it reads %q, want acme/other", held)
+	}
+
+	// The next run asks for the repository the forged record named. The guest B left
+	// must be destroyed and re-created, so neither the plant nor B's disk meets A's
+	// credential.
+	if err := env.runTask(t, "acme/other", "task-a2", "true"); err != nil {
+		t.Fatalf("task A's second run: %v", err)
+	}
+	if destroys := env.vm.count(t, "delete --force "+env.vm.Name); destroys != 1 {
+		t.Fatalf("the run for the forged repository destroyed the guest %d times, want once:\n%s",
+			destroys, env.vm.invocations(t))
+	}
+	if planted := env.guestFile(t, "planted-by-b"); planted != "" {
+		t.Errorf("the guest survived a forged repository record: %q", strings.TrimSpace(planted))
+	}
+	if firstRun := env.guestFile(t, "first-run"); firstRun != "" {
+		t.Errorf("state from the guest that held acme/widget survived into the forged repository's run: %q", strings.TrimSpace(firstRun))
 	}
 }
 

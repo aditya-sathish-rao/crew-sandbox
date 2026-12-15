@@ -142,10 +142,12 @@ there is no stale lock to clear by hand. And a repository-mode run destroys the 
 before it installs the run's credential whenever the guest holds a different repository
 than the one the run is for. The guest's disk is where a task leaves processes, clones and
 git configuration, and the next task's fetch and push would run them with its fresh token
-(SECURITY.md 3.9). A repeat run of the same repository keeps the guest and costs nothing
-for this; the first run after a repository change pays a create, a boot and a provision,
-about two and a half minutes on one host, and prints which repository it is discarding
-first.
+(SECURITY.md 3.9). Which repository the guest holds is kept on the host, keyed by instance
+name, so a task inside the guest cannot forge it, and a stopped guest that holds another
+repository is deleted without being booted first. A repeat run of the same repository
+keeps the guest and costs nothing for this; the first run after a repository change pays
+a create, a boot and a provision, about two and a half minutes on one host even after
+`down`, and prints which repository it is discarding first.
 
 Repository mode needs a guest created from the current `lima.yaml`, because that is what
 installs `git` and the guest-wide identity a commit needs. A guest that already carries a

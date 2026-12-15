@@ -42,20 +42,24 @@ type residencyLock struct {
 	file *os.File
 }
 
-// residencyPath is where the lock for a guest lives: the per-user configuration
-// directory, beside the broker's socket, which is the account-private place for state
-// about this account's one guest.
+// guestStatePath is where the host keeps state about one guest: the per-user
+// configuration directory, beside the broker's socket, which is the account-private
+// place for state about this account's one guest. Nothing in the guest can reach the
+// directory, so a task can neither read nor forge any of it.
 //
 // The name is hex-encoded rather than used as it was typed, so no --name can name a
-// directory above that one. Nothing in the guest can reach the directory, so a task
-// cannot take, break or inspect its own lock - and it needs no path to it, because the
-// lock is the operator's, not the agent's.
-func residencyPath(name string) (string, error) {
+// directory above that one.
+func guestStatePath(name, suffix string) (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil {
-		return "", fmt.Errorf("no per-user config directory to lock the guest in: %w", err)
+		return "", fmt.Errorf("no per-user config directory for the guest's state: %w", err)
 	}
-	return filepath.Join(dir, "crew-sandbox", "guest-"+hex.EncodeToString([]byte(name))+".lock"), nil
+	return filepath.Join(dir, "crew-sandbox", "guest-"+hex.EncodeToString([]byte(name))+suffix), nil
+}
+
+// residencyPath is where the lock for a guest lives.
+func residencyPath(name string) (string, error) {
+	return guestStatePath(name, ".lock")
 }
 
 // acquireResidency takes the lock for a guest without waiting.

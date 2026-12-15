@@ -324,18 +324,24 @@ its own, because the guest survives a run:
 Two stopgaps close it, and neither changes the token path or the broker's rules:
 
 - `run`, `down` and `destroy` take an exclusive `flock(2)` on
-  `<config dir>/crew-sandbox/guest-<name>.lock` before they touch the guest, and refuse
-  rather than wait. The lock is a descriptor, not a file: the kernel releases it when the
+  `<config dir>/crew-sandbox/guest-<hex-encoded name>.lock` before they touch the guest,
+  and refuse rather than wait. The lock is a descriptor, not a file: the kernel releases it when the
   holder exits for any reason, including SIGKILL, so a crashed run leaves no stale lock to
   recover by hand and no timeout to guess at. A leftover lock file gates nothing.
 - A repository-mode run destroys the guest before it installs the run's credential,
-  whenever the repository the guest holds is not the one the run is for. The guest records
-  which repository its disk belongs to (`$HOME/.crew/.repository`, a dotted name no task id
-  can take); a guest that records none is destroyed rather than trusted; and a repeat run
-  of the same repository keeps the guest. Destroying discards that repository's clones and
-  any work in them that was never pushed, and the run says so before it does it.
+  whenever the repository the guest holds is not the one the run is for. The host keeps
+  which repository the guest's disk belongs to, keyed by instance name
+  (`<config dir>/crew-sandbox/guest-<hex-encoded name>.repository`), and only the host
+  process writes it, so a task inside the guest cannot forge the answer. A record that is
+  missing, unreadable or not OWNER/NAME is unknown, and an unknown guest is destroyed
+  rather than trusted; a repeat run of the same repository keeps the guest. A stopped
+  guest that holds another repository is deleted without being started, so discarding it
+  does not pay for a boot of the guest that is about to be gone. Destroying discards that
+  repository's clones and any work in them that was never pushed, and the run says so
+  before it does it.
 
-The cost is a create, a boot and a provision on the first run after a repository change.
+The cost is a create, a boot and a provision on the first run after a repository change,
+including the first run after `down` when the guest held another repository.
 Measured on one host: `limactl delete --force` 0.1 s, `create` 3.0 s, `start` 157 s, and a
 guest command against a warm guest 0.1 s - so a repeat run of the same repository pays
 nothing for this and a repository change pays about two and a half minutes, almost all of
@@ -366,7 +372,7 @@ binary, so the gates that run are the gates that were built.
 | 3.5 broker mints per task | `broker` | a repository outside the allowlist is refused before minting; a minted token sees only its own repository, cannot write the default branch, and stops working after a revoke |
 | 3.2 repository mode mounts nothing | `guest` | with `--repository`: no host mount, the work area is the guest's own disk, and the guest has `git` |
 | 3.5 the push is the only exit | `broker` | the minted token clones over https, pushes `agent/<task>` with git, and the pushed ref points at the commit the clone made |
-| 3.9 no leftover state meets a fresh credential | unit tests | a process, a tampered clone and a planted file task B leaves do not survive into task A's run, and A's token is not read; a second run is refused while one is resident; a killed lock holder leaves no stale lock; a repository change destroys the guest and a repeat run does not |
+| 3.9 no leftover state meets a fresh credential | unit tests | a process, a tampered clone and a planted file task B leaves do not survive into task A's run, and A's token is not read; a second run is refused while one is resident; a killed lock holder leaves no stale lock; a repository change destroys the guest and a repeat run does not; a forged guest record does not keep the guest; a stopped guest that holds another repository is discarded without a second boot |
 | the fleet's tools resolve from the store | `toolchain` | `nix` resolves under `/nix/store`, and the store has no registration errors (a location check, not content integrity) |
 | all of the above, adversarially | `redteam` | seven scripted attacks — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted hooks — each blocked with the evidence printed |
 | Phase 0 the host is configured for it | `headless` | reads back, without changing anything: no idle sleep (machine and disks), restart after a power failure where the hardware exposes it (Apple Silicon does not expose `autorestart`, so the gate reports that line as not applicable), SSH serving with keys only (Remote Login on and the effective configuration free of password sign-in), who the login window signs in and whether FileVault would stop that session starting, that `/etc/kcpassword` is root-owned mode 0600 when automatic sign-in is on and absent when it is off, and that both user agents are loaded under their `org.nixos.*` labels |

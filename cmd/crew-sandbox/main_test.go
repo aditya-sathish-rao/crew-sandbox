@@ -37,9 +37,14 @@ func fakeLimactl(t *testing.T, mounts string) (logPath string) {
 printf '%s\n' "$*" >> "$FM_FAKE_LOG"
 case "$1" in
   list)
-    case "$3" in
-      --json) printf '%s\n' '{"config":{"mounts":[` + mounts + `]}}' ;;
-      *) printf '%s\n' "Running" ;;
+    case "$2" in
+      --format) printf '%s\n' '[{"name":"crew-sandbox","status":"Running"}]' ;;
+      *)
+        case "$3" in
+          --json) printf '%s\n' '{"config":{"mounts":[` + mounts + `]}}' ;;
+          *) printf '%s\n' "Running" ;;
+        esac
+        ;;
     esac
     exit 0
     ;;
@@ -529,9 +534,14 @@ func TestAttachStartsAStoppedInstance(t *testing.T) {
 printf '%s\n' "$*" >> "$FM_FAKE_LOG"
 case "$1" in
   list)
-    case "$3" in
-      --json) printf '%s\n' '{"config":{"mounts":[{"location":"/tmp/repo","mountPoint":"/tmp/repo","writable":true}]}}' ;;
-      *) printf '%s\n' "Stopped" ;;
+    case "$2" in
+      --format) printf '%s\n' '[{"name":"crew-sandbox","status":"Stopped"}]' ;;
+      *)
+        case "$3" in
+          --json) printf '%s\n' '{"config":{"mounts":[{"location":"/tmp/repo","mountPoint":"/tmp/repo","writable":true}]}}' ;;
+          *) printf '%s\n' "Stopped" ;;
+        esac
+        ;;
     esac
     ;;
 esac

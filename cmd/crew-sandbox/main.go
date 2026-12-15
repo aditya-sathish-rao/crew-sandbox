@@ -649,6 +649,9 @@ func cmdDestroy(ctx context.Context, args []string) error {
 	if err := g.Destroy(); err != nil {
 		return err
 	}
+	if err := clearGuestRepository(g.Name); err != nil {
+		return err
+	}
 	fmt.Printf("crew-sandbox: %s is destroyed\n", g.Name)
 	return nil
 }

@@ -124,17 +124,39 @@ func (g Guest) definition() []byte {
 
 // Status reports whether the instance is running. A missing instance is reported
 // as StatusUnknown with no error: "not created yet" is a normal state, not a
-// failure.
+// failure. Every other failure of `limactl list` is an error, because "I could not
+// ask Lima" is not the answer "the instance does not exist", and a caller that
+// discarded a disk on it would skip the discard for a guest that is still there.
+//
+// The answer comes from listing every instance rather than from `list <name>`:
+// Lima exits non-zero for a name it cannot find, and a non-zero exit is also how
+// every other failure reports itself, so a named lookup cannot tell the two apart.
+// Listing all and looking for the name can.
 func (g Guest) Status() (Status, error) {
-	out, err := g.run("list", g.Name, "--format", "{{.Status}}")
+	out, err := g.run("list", "--format", "json")
 	if err != nil {
 		if isNotInstalled(err) {
 			return StatusUnknown, ErrNotInstalled
 		}
-		// limactl list exits non-zero when the instance does not exist.
-		return StatusUnknown, nil
+		return StatusUnknown, fmt.Errorf("limactl list --format json: %w", err)
 	}
-	return Status(strings.TrimSpace(out)), nil
+	body := strings.TrimSpace(out)
+	if body == "" {
+		body = "[]"
+	}
+	var instances []struct {
+		Name   string `json:"name"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(body), &instances); err != nil {
+		return StatusUnknown, fmt.Errorf("limactl list --format json: %w", err)
+	}
+	for _, instance := range instances {
+		if instance.Name == g.Name {
+			return Status(instance.Status), nil
+		}
+	}
+	return StatusUnknown, nil
 }
 
 // ErrMountsNotApplied is returned when a mount was requested for an instance that

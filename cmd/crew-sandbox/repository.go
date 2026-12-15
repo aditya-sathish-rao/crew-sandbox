@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -220,29 +221,37 @@ func runInRepository(
 // deliberately survives a repeat run. Per-task users and the bundle-based transfer close
 // that, and are separate work; SECURITY.md names the gap.
 //
-// A guest this tool has not recorded a repository for is destroyed rather than trusted,
-// which makes the change fail closed: a guest created by `up` or by an older version of
-// this tool holds state whose owner is unknown, and unknown is the wrong answer for a
-// disk that is about to receive a credential. A guest that does not exist yet is fresh by
-// definition and is not destroyed. The cost is one create, boot and provision the first
-// time a repository is used, and nothing on a repeat run of the same repository.
+// The record of which repository the guest holds is the host's, keyed by instance name
+// in the per-user config directory. It is not the guest's, because a task runs as agent
+// inside the VM and could otherwise forge the answer and keep the disk it is about to
+// hand the next task's credential to. A record that is missing, unreadable or not a
+// repository name is unknown, and an unknown guest is destroyed rather than trusted:
+// a guest created by `up` or by an older version of this tool holds state whose owner
+// this version cannot name. A guest that does not exist yet is fresh by definition and
+// is not destroyed, and a stopped guest that holds another repository is deleted
+// without being booted first, so a repository change costs one boot, not two. The cost
+// is one create, boot and provision the first time a repository is used, and nothing on
+// a repeat run of the same repository.
 func startGuestForRepository(g lima.Guest, repo string) error {
-	// Read the status before Start: after it, an instance that did not exist has been
-	// created, and "the guest already existed" is exactly what decides whether there is
-	// anything to discard.
+	held, err := readGuestRepository(g.Name)
+	if err != nil {
+		return err
+	}
+	// Read the status before Start: an instance that did not exist has not been created
+	// yet, and whether the guest exists decides whether there is a disk to discard.
+	// A list failure is an error rather than "missing", because skipping the discard for
+	// a guest that is still there is exactly the exposure this function closes.
 	status, err := g.Status()
 	if err != nil {
-		return err
+		return fmt.Errorf(
+			"run: the guest %s could not be inspected, so this run cannot tell whether its disk belongs to %s: %w",
+			g.Name, repo, err,
+		)
 	}
-	existed := status != lima.StatusUnknown
-	if err := g.Start(); err != nil {
-		return err
+	if held == repo {
+		return g.Start()
 	}
-	held, err := guestRepository(g)
-	if err != nil {
-		return err
-	}
-	if existed && held != repo {
+	if status != lima.StatusUnknown {
 		// Said before it happens, because this discards a disk: a clone of the other
 		// repository and anything in it that was never pushed go with it.
 		fmt.Fprintf(os.Stderr,
@@ -255,20 +264,19 @@ func startGuestForRepository(g lima.Guest, repo string) error {
 				describeHeldRepository(held), err,
 			)
 		}
-		if err := g.Start(); err != nil {
+		if err := clearGuestRepository(g.Name); err != nil {
 			return err
 		}
-		held = ""
 	}
-	if held == repo {
-		return nil
+	if err := g.Start(); err != nil {
+		return err
 	}
-	return recordGuestRepository(g, repo)
+	return recordGuestRepository(g.Name, repo)
 }
 
-// describeHeldRepository renders what the guest says it holds for a message. A guest
-// with no record is not one that held nothing; it is one whose state has no owner this
-// version can name, and saying so is more honest than reporting it empty.
+// describeHeldRepository renders what the host records for a message. A guest with no
+// record is not one that held nothing; it is one whose state has no owner this version
+// can name, and saying so is more honest than reporting it empty.
 func describeHeldRepository(held string) string {
 	if held == "" {
 		return "no recorded repository"
@@ -276,62 +284,54 @@ func describeHeldRepository(held string) string {
 	return held
 }
 
-// repositoryRecordMarker precedes the repository the guest reports, so the value is
-// found even if a profile prints something of its own to stdout.
-const (
-	repositoryRecordMarker = "crew-repository="
-	// repositoryRecordPath is inside the credential directory rather than beside it, so
-	// the umask and ownership the credential directory already has apply to it. It is a
-	// dotted name because a task id may not start with a dot: no task can ever hold the
-	// path, so the record cannot collide with a task's own directory or files.
-	repositoryRecordPath = `$HOME/.crew/.repository`
-)
-
-// readRepositoryScript reports the repository the guest's disk belongs to, or nothing
-// when it records none. It runs as a non-login shell, so no profile can interfere with
-// the answer.
-const readRepositoryScript = `set -eu
-record="` + repositoryRecordPath + `"
-[ -r "$record" ] || exit 0
-printf 'crew-repository=%s\n' "$(cat "$record")"
-`
-
-// writeRepositoryScript records the repository the guest now holds. It writes the same
-// directory installScript does, with the same modes, so the record is the agent's and
-// nobody else's.
-const writeRepositoryScript = `set -eu
-dir="$HOME/.crew"
-umask 077
-mkdir -p "$dir"
-chmod 0700 "$dir"
-cat >"` + repositoryRecordPath + `"
-chmod 0600 "` + repositoryRecordPath + `"
-`
-
-// guestRepository is the repository the guest's disk belongs to, or "" when it records
-// none. The value is the guest's own statement rather than a host-side note about it:
-// a guest destroyed or created by hand cannot leave this answer stale.
-func guestRepository(g lima.Guest) (string, error) {
-	out, err := guestShell(g, false, readRepositoryScript)
+// readGuestRepository is the repository the guest's disk belongs to, or "" when the
+// host records none. The record is the host's, never the guest's: a task runs as agent
+// inside the VM and cannot write this file, so it cannot turn the destroy guard off for
+// a repository it does not hold. A record that is missing, unreadable or not a
+// repository name is unknown, and unknown is destroyed rather than trusted.
+func readGuestRepository(name string) (string, error) {
+	path, err := guestStatePath(name, ".repository")
 	if err != nil {
-		return "", fmt.Errorf("run: the guest could not report which repository it holds: %w", err)
+		return "", err
 	}
-	for _, line := range strings.Split(out, "\n") {
-		if held, ok := strings.CutPrefix(strings.TrimSpace(line), repositoryRecordMarker); ok {
-			return strings.TrimSpace(held), nil
-		}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return "", nil
 	}
-	return "", nil
+	held := strings.TrimSpace(string(body))
+	if !repositoryPattern.MatchString(held) {
+		return "", nil
+	}
+	return held, nil
 }
 
 // recordGuestRepository records the repository the guest holds. A run that cannot
 // record it is refused: the next run would have no way to tell whether the disk it is
 // about to hand a credential to belongs to this repository, and guessing there is the
 // exposure this file exists to close.
-func recordGuestRepository(g lima.Guest, repo string) error {
-	argv := []string{"bash", "-c", writeRepositoryScript, "crew-sandbox"}
-	if _, err := g.RunInput(argv, "", repo+"\n"); err != nil {
+func recordGuestRepository(name, repo string) error {
+	path, err := guestStatePath(name, ".repository")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("run: the host directory for the guest's repository record: %w", err)
+	}
+	if err := os.WriteFile(path, []byte(repo+"\n"), 0o600); err != nil {
 		return fmt.Errorf("run: the guest could not record that it holds %s, so the next run could not tell what its disk belongs to: %w", repo, err)
+	}
+	return nil
+}
+
+// clearGuestRepository forgets which repository the guest held, for when the guest has
+// been destroyed.
+func clearGuestRepository(name string) error {
+	path, err := guestStatePath(name, ".repository")
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("the guest's repository record %s: %w", path, err)
 	}
 	return nil
 }
