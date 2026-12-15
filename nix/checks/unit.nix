@@ -7,6 +7,10 @@
   git,
   lima,
   nodejs,
+  # The machine's own process-table tool, which the guest model in the tests needs on macOS
+  # (`ps -E`) and not on Linux (it reads /proc). Empty list by default so the check can be
+  # evaluated for either system.
+  ps ? [ ],
 }:
 buildGoModule {
   pname = "crew-sandbox-unit";
@@ -20,7 +24,8 @@ buildGoModule {
     git
     lima
     nodejs
-  ];
+  ]
+  ++ ps;
 
   # The tests are the product; there is no binary to install. A check derivation
   # must still produce an output path, so the test log is written to $out.

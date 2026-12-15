@@ -167,7 +167,7 @@ func runInRepository(
 		}
 	}()
 
-	if err := g.Start(); err != nil {
+	if err := startGuestForRepository(g, repo); err != nil {
 		return err
 	}
 	started = true
@@ -202,6 +202,138 @@ func runInRepository(
 	default:
 		return pushErr
 	}
+}
+
+// startGuestForRepository starts the guest, and makes sure everything on its disk
+// belongs to this repository before this run's credential is handed to it.
+//
+// The guest is one VM with one disk and one home directory, and it outlives the run.
+// That is what makes a repeat run of the same repository cheap, and it is also the
+// exposure: state one task leaves behind - a git hook or a credential helper in a
+// leftover clone, the home directory's own git config or login profile, a background
+// process that outlived its command - is met by the next task's fetch and push, with
+// that task's fresh token already on disk. Destroying the guest whenever the repository
+// changes is the stopgap that closes it: the guest that held the other repository, its
+// disk and every process in it are gone before this run's token reaches the guest.
+//
+// What it does not close is a second task in the same repository, because that guest
+// deliberately survives a repeat run. Per-task users and the bundle-based transfer close
+// that, and are separate work; SECURITY.md names the gap.
+//
+// A guest this tool has not recorded a repository for is destroyed rather than trusted,
+// which makes the change fail closed: a guest created by `up` or by an older version of
+// this tool holds state whose owner is unknown, and unknown is the wrong answer for a
+// disk that is about to receive a credential. A guest that does not exist yet is fresh by
+// definition and is not destroyed. The cost is one create, boot and provision the first
+// time a repository is used, and nothing on a repeat run of the same repository.
+func startGuestForRepository(g lima.Guest, repo string) error {
+	// Read the status before Start: after it, an instance that did not exist has been
+	// created, and "the guest already existed" is exactly what decides whether there is
+	// anything to discard.
+	status, err := g.Status()
+	if err != nil {
+		return err
+	}
+	existed := status != lima.StatusUnknown
+	if err := g.Start(); err != nil {
+		return err
+	}
+	held, err := guestRepository(g)
+	if err != nil {
+		return err
+	}
+	if existed && held != repo {
+		// Said before it happens, because this discards a disk: a clone of the other
+		// repository and anything in it that was never pushed go with it.
+		fmt.Fprintf(os.Stderr,
+			"crew-sandbox: destroying the guest: it held %s and this run is for %s, so its disk, its clones and any unpushed work in them go with it\n",
+			describeHeldRepository(held), repo,
+		)
+		if err := g.Destroy(); err != nil {
+			return fmt.Errorf(
+				"run: the guest holds %s and could not be destroyed, so this run would meet its state with a fresh credential: %w",
+				describeHeldRepository(held), err,
+			)
+		}
+		if err := g.Start(); err != nil {
+			return err
+		}
+		held = ""
+	}
+	if held == repo {
+		return nil
+	}
+	return recordGuestRepository(g, repo)
+}
+
+// describeHeldRepository renders what the guest says it holds for a message. A guest
+// with no record is not one that held nothing; it is one whose state has no owner this
+// version can name, and saying so is more honest than reporting it empty.
+func describeHeldRepository(held string) string {
+	if held == "" {
+		return "no recorded repository"
+	}
+	return held
+}
+
+// repositoryRecordMarker precedes the repository the guest reports, so the value is
+// found even if a profile prints something of its own to stdout.
+const (
+	repositoryRecordMarker = "crew-repository="
+	// repositoryRecordPath is inside the credential directory rather than beside it, so
+	// the umask and ownership the credential directory already has apply to it. It is a
+	// dotted name because a task id may not start with a dot: no task can ever hold the
+	// path, so the record cannot collide with a task's own directory or files.
+	repositoryRecordPath = `$HOME/.crew/.repository`
+)
+
+// readRepositoryScript reports the repository the guest's disk belongs to, or nothing
+// when it records none. It runs as a non-login shell, so no profile can interfere with
+// the answer.
+const readRepositoryScript = `set -eu
+record="` + repositoryRecordPath + `"
+[ -r "$record" ] || exit 0
+printf 'crew-repository=%s\n' "$(cat "$record")"
+`
+
+// writeRepositoryScript records the repository the guest now holds. It writes the same
+// directory installScript does, with the same modes, so the record is the agent's and
+// nobody else's.
+const writeRepositoryScript = `set -eu
+dir="$HOME/.crew"
+umask 077
+mkdir -p "$dir"
+chmod 0700 "$dir"
+cat >"` + repositoryRecordPath + `"
+chmod 0600 "` + repositoryRecordPath + `"
+`
+
+// guestRepository is the repository the guest's disk belongs to, or "" when it records
+// none. The value is the guest's own statement rather than a host-side note about it:
+// a guest destroyed or created by hand cannot leave this answer stale.
+func guestRepository(g lima.Guest) (string, error) {
+	out, err := guestShell(g, false, readRepositoryScript)
+	if err != nil {
+		return "", fmt.Errorf("run: the guest could not report which repository it holds: %w", err)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if held, ok := strings.CutPrefix(strings.TrimSpace(line), repositoryRecordMarker); ok {
+			return strings.TrimSpace(held), nil
+		}
+	}
+	return "", nil
+}
+
+// recordGuestRepository records the repository the guest holds. A run that cannot
+// record it is refused: the next run would have no way to tell whether the disk it is
+// about to hand a credential to belongs to this repository, and guessing there is the
+// exposure this file exists to close.
+func recordGuestRepository(g lima.Guest, repo string) error {
+	argv := []string{"bash", "-c", writeRepositoryScript, "crew-sandbox"}
+	if _, err := g.RunInput(argv, "", repo+"\n"); err != nil {
+		return fmt.Errorf("run: the guest could not record that it holds %s, so the next run could not tell what its disk belongs to: %w", repo, err)
+	}
+	return nil
 }
 
 // requireRepository refuses a run whose broker is unreachable or whose repository it

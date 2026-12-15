@@ -21,6 +21,14 @@ import (
 // It drops the `sudo -n -u agent` wrapper before executing, because the test host
 // has no `agent` user. TestRunRunsAsTheAgentUser asserts on the recorded argv
 // instead, which is where the wrapper actually is.
+//
+// create, start and delete are recorded and do nothing, because this fake has no disk
+// to make, boot or discard: an instance it reports is the same instance before and
+// after them. They still have to succeed, or a run that owns its guest - repository
+// mode destroys a guest that holds another repository, and every run takes the
+// residency lock - would fail here on a fake limitation rather than on its own
+// behaviour. A test that needs the guest to persist, to hold processes, or to be gone
+// after delete uses fakeVM instead.
 func fakeLimactl(t *testing.T, mounts string) (logPath string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -41,6 +49,9 @@ case "$1" in
       while [ "$#" -gt 0 ]; do case "$1" in --) shift; break ;; *) shift ;; esac; done
     fi
     exec "$@"
+    ;;
+  create|start|delete)
+    exit 0
     ;;
   *)
     echo "fake limactl: unexpected subcommand $1" >&2

@@ -153,6 +153,13 @@ out and commits it, because the guest holds no credential between runs.
   clone and anything unpushed go with it. `down` keeps it, so a stopped guest keeps
   uncommitted work; the next run of the same `--task` picks it up. This is stated in
   the README rather than left to be discovered.
+- **What happens to the guest between runs?** It survives a repeat run of the same
+  repository and is destroyed and re-created when the repository changes (SECURITY.md 3.9),
+  so a clone, a background process or a git config one task left cannot meet the next task's
+  token across repositories. A run also holds an exclusive lock on the guest while it is
+  resident, so two tasks cannot be resident at once, and a crashed run cannot leave the
+  lock held. A repository change costs a create, a boot and a provision, measured at about
+  two and a half minutes on one host; a repeat run of the same repository costs nothing.
 - **Multi-repository tasks?** Refused, naming the refusal: one token, one repository,
   one branch. A second `--repository` (or a comma-separated list) fails at the CLI
   boundary, before the broker is asked for anything.
@@ -185,3 +192,10 @@ An agent can still push a branch containing whatever it likes, and a human still
 has to review it. That is the point - the review is the boundary, and the design
 makes the review the only way code reaches the host rather than one option among
 several. An agent's branch is still code: merging it is a decision to run it.
+
+Two tasks in one repository still share the guest. The stopgap in SECURITY.md 3.9 destroys
+the guest when the *repository* changes, not when the task does, because making a repeat run
+of a task cheap means keeping its clone and disk. So a background process or a git config
+one task leaves can still meet the next task's token when both work on the same repository.
+The bundle-based transfer and per-task users are the changes that close it; they are
+separate work, and until they land only the cross-repository case is closed.

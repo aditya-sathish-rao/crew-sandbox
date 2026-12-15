@@ -305,6 +305,49 @@ what needs neither: the directory comes back 0700 and the socket 0600 even when 
 0755 directory, both are owned by the broker's uid, and a dial is refused once the
 directory's search bit is gone.
 
+### 3.9 One task at a time, and a guest that belongs to one repository
+
+Two tasks share one guest, one home directory and one disk, and repository mode hands a
+fresh GitHub token to that guest on every run. Serializing runs is therefore not enough on
+its own, because the guest survives a run:
+
+- **A background process outlives a normal exit.** The run's process group is ended only
+  when the run is cancelled (`internal/lima`, `RunIO` and `endRun`), which is what Ctrl-C
+  and a dropped ssh session need. A process a task started and did not wait for therefore
+  keeps running in the guest after its task exits, and can wait for the next task's token
+  file to appear.
+- **State outlives a normal exit.** A task can write into the shared home and into another
+  task's clone. A git hook, `core.hooksPath` or `core.fsmonitor` in a clone's
+  `.git/config`, the home's own `.gitconfig` or `.profile`: the next task's fetch, switch
+  and push run all of it, as `agent`, with that task's fresh token already on disk.
+
+Two stopgaps close it, and neither changes the token path or the broker's rules:
+
+- `run`, `down` and `destroy` take an exclusive `flock(2)` on
+  `<config dir>/crew-sandbox/guest-<name>.lock` before they touch the guest, and refuse
+  rather than wait. The lock is a descriptor, not a file: the kernel releases it when the
+  holder exits for any reason, including SIGKILL, so a crashed run leaves no stale lock to
+  recover by hand and no timeout to guess at. A leftover lock file gates nothing.
+- A repository-mode run destroys the guest before it installs the run's credential,
+  whenever the repository the guest holds is not the one the run is for. The guest records
+  which repository its disk belongs to (`$HOME/.crew/.repository`, a dotted name no task id
+  can take); a guest that records none is destroyed rather than trusted; and a repeat run
+  of the same repository keeps the guest. Destroying discards that repository's clones and
+  any work in them that was never pushed, and the run says so before it does it.
+
+The cost is a create, a boot and a provision on the first run after a repository change.
+Measured on one host: `limactl delete --force` 0.1 s, `create` 3.0 s, `start` 157 s, and a
+guest command against a warm guest 0.1 s - so a repeat run of the same repository pays
+nothing for this and a repository change pays about two and a half minutes, almost all of
+it boot.
+
+**What this does not close is a second task in the same repository.** The guest survives a
+same-repository repeat run - that is what makes it cheap - so a process or a git config one
+task left there can still meet the next task's token. Closing that needs the work to stop
+leaving through shared guest state (the bundle-based transfer) and needs a task not to be
+the same unprivileged user as the last one (per-task users); both are separate changes.
+Until they land, a task id is a name, not a boundary between two agents.
+
 ## 4. Verification
 
 The gates are phases in `verify/gates/check.sh`, each backed by a script in the same
@@ -323,6 +366,7 @@ binary, so the gates that run are the gates that were built.
 | 3.5 broker mints per task | `broker` | a repository outside the allowlist is refused before minting; a minted token sees only its own repository, cannot write the default branch, and stops working after a revoke |
 | 3.2 repository mode mounts nothing | `guest` | with `--repository`: no host mount, the work area is the guest's own disk, and the guest has `git` |
 | 3.5 the push is the only exit | `broker` | the minted token clones over https, pushes `agent/<task>` with git, and the pushed ref points at the commit the clone made |
+| 3.9 no leftover state meets a fresh credential | unit tests | a process, a tampered clone and a planted file task B leaves do not survive into task A's run, and A's token is not read; a second run is refused while one is resident; a killed lock holder leaves no stale lock; a repository change destroys the guest and a repeat run does not |
 | the fleet's tools resolve from the store | `toolchain` | `nix` resolves under `/nix/store`, and the store has no registration errors (a location check, not content integrity) |
 | all of the above, adversarially | `redteam` | seven scripted attacks — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted hooks — each blocked with the evidence printed |
 | Phase 0 the host is configured for it | `headless` | reads back, without changing anything: no idle sleep (machine and disks), restart after a power failure where the hardware exposes it (Apple Silicon does not expose `autorestart`, so the gate reports that line as not applicable), SSH serving with keys only (Remote Login on and the effective configuration free of password sign-in), who the login window signs in and whether FileVault would stop that session starting, that `/etc/kcpassword` is root-owned mode 0600 when automatic sign-in is on and absent when it is off, and that both user agents are loaded under their `org.nixos.*` labels |
@@ -395,6 +439,17 @@ broker to a Unix domain socket whose directory is 0700 and whose socket is 0600,
 kernel refuses another account at connect (3.8). Per-task authorization is a separate
 decision and is still not made.
 
+**The guest outlived every task, with everything the last task put in it.** A normal exit
+left the guest's processes running and its disk as the last task left it, while the next
+run installed a fresh token in that same home. One task could leave a process waiting for
+the next task's token file, and could leave a git hook or `core.fsmonitor` in a clone the
+next task would fetch into - and either ran with the next task's credential. Fixed by the
+residency lock and the destroy-on-repository-change stopgap in 3.9.
+`cmd/crew-sandbox`'s gate `TestLeftoverGuestStateCannotMeetTheNextTasksCredential` fails on
+the code before it, reporting a live process, the tampering executing (`profile`,
+`fsmonitor`, `pre-push`), the token read from the file, and the planted file still present,
+and passes after.
+
 **Gate scripts were staged in an agent-writable directory.** The gate copied its
 scripts to `/tmp` and ran them as root. A crewmate could pre-create the path. It
 failed closed — rsync refused to clobber — but the failure read as broken
@@ -406,6 +461,11 @@ on tmpfs and treating a failed copy as a named tampering failure.
 - **Everything runs in one guest.** Commands share the same kernel boundary and are
   not separated from each other. A compromise of one is contained by the VM, but not
   from the others inside it.
+- **Tasks of one repository share the guest.** 3.9 destroys the guest when the repository
+  changes, which closes the cross-repository case, but two tasks in the same repository
+  still share one home, one disk and one `agent` account, so a process or a git config one
+  of them leaves can meet the next one's token. The bundle-based transfer and per-task
+  users are the changes that close it; neither is built.
 - **The Nix store is owned by the agent.** The guest uses single-user Nix, so `/nix`
   and `/nix/store` belong to `agent` and a crewmate can replace the very tools it
   runs. The `toolchain` gate proves each tool *resolves under* `/nix/store`, and

@@ -135,6 +135,18 @@ it has expired the broker treats the entry as gone, so a dead credential never b
 task id, and `crew-sandbox down` clears a held token that is still live when no run is
 using it.
 
+A task is also one resident at a time, and the guest belongs to one repository at a time.
+`run`, `down` and `destroy` take an exclusive lock on the guest and refuse while another
+task holds it; the kernel releases that lock when its holder exits, including a crash, so
+there is no stale lock to clear by hand. And a repository-mode run destroys the guest
+before it installs the run's credential whenever the guest holds a different repository
+than the one the run is for. The guest's disk is where a task leaves processes, clones and
+git configuration, and the next task's fetch and push would run them with its fresh token
+(SECURITY.md 3.9). A repeat run of the same repository keeps the guest and costs nothing
+for this; the first run after a repository change pays a create, a boot and a provision,
+about two and a half minutes on one host, and prints which repository it is discarding
+first.
+
 Repository mode needs a guest created from the current `lima.yaml`, because that is what
 installs `git` and the guest-wide identity a commit needs. A guest that already carries a
 workspace mount is refused: Lima fixes mounts at creation, so that mount cannot be taken
@@ -151,6 +163,9 @@ The clone lives on the guest's disk, like everything else the agent produces.
   rather than discarding them.
 - `crew-sandbox destroy` deletes the VM and its disk. The clone, its history and anything
   unpushed are gone. What was pushed is on the remote under `agent/<task>`.
+- A `run` destroys the guest itself when the repository changes, before it installs the
+  run's token, and says which repository it is discarding. A repeat run of the same
+  repository does not, and keeps the disk as it was.
 
 Review is where the boundary ends, and in this mode it is also the only way code reaches
 you. An `agent/<task>` branch is still code: merging it is a decision to run it, and it
