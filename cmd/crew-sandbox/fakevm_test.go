@@ -251,9 +251,11 @@ func fakeList(store string, args []string) int {
 	}
 	for _, arg := range args[1:] {
 		if arg == "--json" {
-			// Every instance this model creates mounted nothing: repository mode is the
-			// mode that uses it, and it asks for no mount.
-			fmt.Println(`{"config":{"mounts":[]}}`)
+			mounts, err := os.ReadFile(filepath.Join(instance, "mounts.json"))
+			if err != nil {
+				mounts = []byte("[]")
+			}
+			fmt.Printf("{\"config\":{\"mounts\":%s}}\n", strings.TrimSpace(string(mounts)))
 			return 0
 		}
 	}
@@ -302,10 +304,12 @@ func fakeListAll(store string) int {
 }
 
 // fakeCreate makes an instance, copies the image template into its home, and gives it
-// the marker `delete` and `shell` find its processes by. It reads --name and skips mount
-// overrides: the definition this model boots mounts nothing.
+// the marker `delete` and `shell` find its processes by. It reads --name and applies
+// the mount overrides the tool passes with --set, so an instance created with a
+// workspace reports that mount for the rest of its life, as Lima does.
 func fakeCreate(store string, args []string) int {
 	name := ""
+	mounts := make([]json.RawMessage, 0)
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--name":
@@ -315,6 +319,17 @@ func fakeCreate(store string, args []string) int {
 			}
 		case "--set":
 			i++
+			if i < len(args) {
+				set := args[i]
+				if idx := strings.Index(set, "["); idx >= 0 {
+					var parsed []json.RawMessage
+					if err := json.Unmarshal([]byte(set[idx:]), &parsed); err != nil {
+						fmt.Fprintf(os.Stderr, "fake limactl create: mount override %q: %v\n", set, err)
+						return 1
+					}
+					mounts = append(mounts, parsed...)
+				}
+			}
 		}
 	}
 	if name == "" {
@@ -328,6 +343,15 @@ func fakeCreate(store string, args []string) int {
 	}
 	home := filepath.Join(instance, "home")
 	if err := os.MkdirAll(home, 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "fake limactl create: %v\n", err)
+		return 1
+	}
+	encodedMounts, err := json.Marshal(mounts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fake limactl create: %v\n", err)
+		return 1
+	}
+	if err := os.WriteFile(filepath.Join(instance, "mounts.json"), encodedMounts, 0o600); err != nil {
 		fmt.Fprintf(os.Stderr, "fake limactl create: %v\n", err)
 		return 1
 	}

@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/aditya-sathish-rao/crew-sandbox/internal/lima"
 )
 
 // lockTestHome moves HOME, and with it the per-user config directory the lock lives in,
@@ -327,6 +329,40 @@ func TestAnUnrecordedGuestIsDestroyed(t *testing.T) {
 				t.Fatalf("the unrecorded guest's disk met the run's credential: %v", err)
 			}
 		})
+	}
+}
+
+// TestAMountedUnrecordedGuestIsDestroyedAndReplaced covers the guest `up --workspace
+// ... --writable` leaves: it carries a host mount and no repository record, so a
+// repository-mode run destroys it and creates a fresh unmounted guest in its place.
+func TestAMountedUnrecordedGuestIsDestroyedAndReplaced(t *testing.T) {
+	env := newGateEnv(t, "acme/widget")
+	workspace := t.TempDir()
+	allowWorkspace(t, workspace)
+
+	if err := run([]string{"up", "--workspace", workspace, "--writable"}); err != nil {
+		t.Fatalf("up with a workspace: %v", err)
+	}
+	unmounted := lima.Guest{Name: env.vm.Name}
+	if err := unmounted.Start(); !errors.Is(err, lima.ErrMountsNotApplied) {
+		t.Fatalf("the guest up created did not report its workspace mount: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(env.vm.Home(), "planted-before-run"), []byte("left on the old disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.runTask(t, "acme/widget", "task-1", "true"); err != nil {
+		t.Fatalf("the run over the mounted guest: %v", err)
+	}
+	if destroys := env.vm.count(t, "delete --force "+env.vm.Name); destroys != 1 {
+		t.Fatalf("the mounted guest was destroyed %d times, want once:\n%s",
+			destroys, env.vm.invocations(t))
+	}
+	if _, err := os.Stat(filepath.Join(env.vm.Home(), "planted-before-run")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the mounted guest's disk met the run's credential: %v", err)
+	}
+	if err := unmounted.Start(); err != nil {
+		t.Fatalf("the guest that replaced the mounted one still carries its mount: %v", err)
 	}
 }
 

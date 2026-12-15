@@ -372,10 +372,20 @@ binary, so the gates that run are the gates that were built.
 | 3.5 broker mints per task | `broker` | a repository outside the allowlist is refused before minting; a minted token sees only its own repository, cannot write the default branch, and stops working after a revoke |
 | 3.2 repository mode mounts nothing | `guest` | with `--repository`: no host mount, the work area is the guest's own disk, and the guest has `git` |
 | 3.5 the push is the only exit | `broker` | the minted token clones over https, pushes `agent/<task>` with git, and the pushed ref points at the commit the clone made |
-| 3.9 no leftover state meets a fresh credential | unit tests | a process, a tampered clone and a planted file task B leaves do not survive into task A's run, and A's token is not read; a second run is refused while one is resident; a killed lock holder leaves no stale lock; a repository change destroys the guest and a repeat run does not; a guest whose host record is missing or unparsable is destroyed too; a forged guest record does not keep the guest; a stopped guest that holds another repository is discarded without a second boot |
 | the fleet's tools resolve from the store | `toolchain` | `nix` resolves under `/nix/store`, and the store has no registration errors (a location check, not content integrity) |
 | all of the above, adversarially | `redteam` | seven scripted attacks — host filesystem, credentials, exfiltration, pushes, host services, sudo, planted hooks — each blocked with the evidence printed |
 | Phase 0 the host is configured for it | `headless` | reads back, without changing anything: no idle sleep (machine and disks), restart after a power failure where the hardware exposes it (Apple Silicon does not expose `autorestart`, so the gate reports that line as not applicable), SSH serving with keys only (Remote Login on and the effective configuration free of password sign-in), who the login window signs in and whether FileVault would stop that session starting, that `/etc/kcpassword` is root-owned mode 0600 when automatic sign-in is on and absent when it is off, and that both user agents are loaded under their `org.nixos.*` labels |
+
+The 3.9 gate is not a `check` phase and `check all` does not run it: it is the Go tests in
+`cmd/crew-sandbox`, run by `go test ./...` and by the flake's `checks.unit` (`nix flake
+check`), because it drives the lifecycle against an in-process guest model rather than a
+real VM. It asserts that a process, a tampered clone and a planted file task B leaves do
+not survive into task A's run, and A's token is not read; that a second run is refused
+while one is resident; that a killed lock holder leaves no stale lock; that a repository
+change destroys the guest and a repeat run does not; that a guest whose host record is
+missing or unparsable is destroyed too; that a forged guest record does not keep the
+guest; and that a stopped guest that holds another repository is discarded without a
+second boot.
 
 `check all` runs every phase except `headless` in one process, because a boundary that
 holds in isolation can still fail in combination. `headless` is the one phase outside it:
