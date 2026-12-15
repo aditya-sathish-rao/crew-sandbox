@@ -38,7 +38,7 @@ printf '%s\n' "$*" >> "$FM_FAKE_LOG"
 case "$1" in
   list)
     case "$2" in
-      --format) printf '%s\n' '[{"name":"crew-sandbox","status":"Running"}]' ;;
+      --format) printf '%s\n' '{"name":"crew-sandbox","status":"Running"}' ;;
       *)
         case "$3" in
           --json) printf '%s\n' '{"config":{"mounts":[` + mounts + `]}}' ;;
@@ -535,7 +535,7 @@ printf '%s\n' "$*" >> "$FM_FAKE_LOG"
 case "$1" in
   list)
     case "$2" in
-      --format) printf '%s\n' '[{"name":"crew-sandbox","status":"Stopped"}]' ;;
+      --format) printf '%s\n' '{"name":"crew-sandbox","status":"Stopped"}' ;;
       *)
         case "$3" in
           --json) printf '%s\n' '{"config":{"mounts":[{"location":"/tmp/repo","mountPoint":"/tmp/repo","writable":true}]}}' ;;

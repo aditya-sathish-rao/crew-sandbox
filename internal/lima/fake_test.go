@@ -51,8 +51,9 @@ esac
 }
 
 // fakeLimactl writes a shell script that answers `list --format json` with an
-// instance of the given status, `list <name> --json` with the given mounts, and
-// fails every other subcommand. It lets the lifecycle logic be tested without a VM.
+// instance of the given status, one JSON object on one line as Lima does,
+// `list <name> --json` with the given mounts, and fails every other subcommand. It
+// lets the lifecycle logic be tested without a VM.
 func fakeLimactl(t *testing.T, status string, mounts ...Mount) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -75,7 +76,7 @@ func fakeLimactl(t *testing.T, status string, mounts ...Mount) string {
 case "$1" in
   list)
     case "$2" in
-      --format) printf '%s\n' '[` + json + `]' ;;
+      --format) printf '%s\n' '` + json + `' ;;
       *)
         case "$3" in
           --json) printf '%s\n' '` + json + `' ;;

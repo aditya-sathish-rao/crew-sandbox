@@ -140,23 +140,30 @@ func (g Guest) Status() (Status, error) {
 		}
 		return StatusUnknown, fmt.Errorf("limactl list --format json: %w", err)
 	}
-	body := strings.TrimSpace(out)
-	if body == "" {
-		body = "[]"
-	}
-	var instances []struct {
-		Name   string `json:"name"`
-		Status string `json:"status"`
-	}
-	if err := json.Unmarshal([]byte(body), &instances); err != nil {
-		return StatusUnknown, fmt.Errorf("limactl list --format json: %w", err)
-	}
-	for _, instance := range instances {
-		if instance.Name == g.Name {
+	return parseInstanceList(out, g.Name)
+}
+
+// parseInstanceList reads what `limactl list --format json` prints: JSON lines, one
+// bare object per instance. An instance that is absent from the list answers
+// StatusUnknown with no error; a line that is not an object is an error, because a
+// list this package cannot read must not be mistaken for an instance that is gone.
+func parseInstanceList(out, name string) (Status, error) {
+	decoder := json.NewDecoder(strings.NewReader(out))
+	for {
+		var instance struct {
+			Name   string `json:"name"`
+			Status string `json:"status"`
+		}
+		if err := decoder.Decode(&instance); err != nil {
+			if errors.Is(err, io.EOF) {
+				return StatusUnknown, nil
+			}
+			return StatusUnknown, fmt.Errorf("limactl list --format json: %w", err)
+		}
+		if instance.Name == name {
 			return Status(instance.Status), nil
 		}
 	}
-	return StatusUnknown, nil
 }
 
 // ErrMountsNotApplied is returned when a mount was requested for an instance that

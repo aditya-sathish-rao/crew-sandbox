@@ -318,7 +318,7 @@ func recordGuestRepository(name, repo string) error {
 		return fmt.Errorf("run: the host directory for the guest's repository record: %w", err)
 	}
 	if err := os.WriteFile(path, []byte(repo+"\n"), 0o600); err != nil {
-		return fmt.Errorf("run: the guest could not record that it holds %s, so the next run could not tell what its disk belongs to: %w", repo, err)
+		return fmt.Errorf("run: the host file %s could not record that the guest holds %s, so the next run could not tell what its disk belongs to: %w", path, repo, err)
 	}
 	return nil
 }

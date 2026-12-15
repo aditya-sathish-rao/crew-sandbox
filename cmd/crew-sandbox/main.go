@@ -140,7 +140,10 @@ A run is the only task in the guest at a time: run, down and destroy take an exc
 on it and refuse while another task is resident. The kernel releases that lock when its
 holder exits, including a crash, so there is no stale lock to clear. A repository-mode run
 also destroys the guest before it installs the run's credential whenever the guest holds a
-different repository than the one the run is for: the guest's disk is where a task leaves
+different repository than the one the run is for, or whenever the host has no usable
+record of which repository it holds: a record that is missing, unreadable or not
+OWNER/NAME is unknown, and an unknown guest is destroyed rather than trusted, including
+one that up --workspace ... --writable created. The guest's disk is where a task leaves
 processes, clones and git configuration, and the next task's fetch and push would run them
 with its fresh token. A repeat run of the same repository keeps the guest, and the first
 run after a repository change pays a create, a boot and a provision.

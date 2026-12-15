@@ -19,7 +19,7 @@ echo "$1" >> "` + logPath + `"
 case "$1" in
   list)
     case "$2" in
-      --format) printf '[]\n' ;;
+      --format) printf '' ;;
       *) exit 1 ;;
     esac
     ;;

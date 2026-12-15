@@ -265,9 +265,10 @@ func fakeList(store string, args []string) int {
 	return 0
 }
 
-// fakeListAll answers `list --format json` with every instance in the store, and
-// exits zero even when the store is empty: "no instances" is an answer, not a
-// failure, and the caller decides whether its own name is among them.
+// fakeListAll answers `list --format json` with every instance in the store, one bare
+// JSON object per line as Lima prints them, and exits zero even when the store is
+// empty: "no instances" is an answer, not a failure, and the caller decides whether
+// its own name is among them.
 func fakeListAll(store string) int {
 	type instance struct {
 		Name   string `json:"name"`
@@ -289,12 +290,14 @@ func fakeListAll(store string) int {
 		}
 		instances = append(instances, instance{Name: entry.Name(), Status: status})
 	}
-	body, err := json.Marshal(instances)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "fake limactl list: %v\n", err)
-		return 1
+	for _, instance := range instances {
+		body, err := json.Marshal(instance)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fake limactl list: %v\n", err)
+			return 1
+		}
+		fmt.Println(string(body))
 	}
-	fmt.Println(string(body))
 	return 0
 }
 

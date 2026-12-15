@@ -694,7 +694,7 @@ printf '%s\n' "$*" >> "$FM_FAKE_LOG"
 case "$1" in
   list)
     case "$2" in
-      --format) printf '%s\n' '[{"name":"crew-test","status":"Stopped"}]' ;;
+      --format) printf '%s\n' '{"name":"crew-test","status":"Stopped"}' ;;
       *)
         case "$3" in
           --json) printf '%s\n' '{"config":{"mounts":[{"location":"/tmp/repo","mountPoint":"/tmp/repo","writable":true}]}}' ;;

@@ -86,7 +86,7 @@ checkout (untracked files, `.env`). Cloning from the broker's token is cleaner.
 | `cmd/crew-sandbox/repository.go` | The mode itself: repository and task validation, the broker preflight and mint, the credential file, clone, the replacement minted for the push, push, and revoke. |
 | `internal/broker/client.go` | `Repos`, `Mint`, `Replace` and `Revoke`: the allowlist a run checks, the token it clones with, the fresh token it mints for the push in place of that one, and the revoke at teardown. |
 | `internal/broker/broker.mjs` | The token table the push depends on: a replacement only when the request presents the exact token it supersedes, an in-flight mint that reserves the task, a lapsed entry treated as absent and kept for the sweep, and a superseded token whose revoke did not confirm kept for `/revoke-all`. An allowlist entry not spelled `OWNER/NAME` is refused at startup. `internal/broker/README.md` owns the mechanism. |
-| `internal/lima/lima.go` | `RunInput`, so the token crosses into the guest on stdin rather than in an argv or a host file. The mount model is unchanged: mounts are already optional and exact-matched, so repository mode simply asks for none, and an instance that still carries one is refused. |
+| `internal/lima/lima.go` | `RunInput`, so the token crosses into the guest on stdin rather than in an argv or a host file. The mount model is unchanged: mounts are already optional and exact-matched, so repository mode simply asks for none, and a guest the host records as holding this repository that still carries one is refused. A guest with no usable host record is destroyed and re-created instead, so it cannot keep the mount either. |
 | `internal/lima/lima.yaml` | `git` and `ca-certificates` in the provisioned toolchain, and a guest-wide commit identity so `git commit` works without per-task git identity work. |
 | `verify/gates/` | `guest` gains a repository-mode case: no host mount, the work area is the guest's own disk, and the guest has `git`. `broker` gains a real clone and push of an agent branch with the minted token, checked against the ref the clone produced. |
 | `README.md`, `SECURITY.md` | The repository-mode workflow and what `down` versus `destroy` does to the clone; the statement that review is where the boundary ends and that an agent's branch is still code. |
@@ -154,11 +154,14 @@ out and commits it, because the guest holds no credential between runs.
   uncommitted work; the next run of the same `--task` picks it up. This is stated in
   the README rather than left to be discovered.
 - **What happens to the guest between runs?** It survives a repeat run of the same
-  repository and is destroyed and re-created when the repository changes (SECURITY.md 3.9),
-  so a clone, a background process or a git config one task left cannot meet the next task's
-  token across repositories. Which repository the guest holds is recorded on the host, not
-  by the guest, so a task cannot forge it, and a stopped guest that holds another
-  repository is discarded without being booted first. A run also holds an exclusive lock
+  repository and is destroyed and re-created when the repository changes or when the host
+  has no usable record of which repository it holds (SECURITY.md 3.9), so a clone, a
+  background process or a git config one task left cannot meet the next task's token
+  across repositories. Which repository the guest holds is recorded on the host, not by
+  the guest, so a task cannot forge it; a guest whose record is missing, unreadable or
+  not OWNER/NAME is unknown and is discarded, including one `up --workspace ...
+  --writable` made; and a stopped guest that holds another repository is discarded
+  without being booted first. A run also holds an exclusive lock
   on the guest while it is resident, so two tasks cannot be resident at once, and a crashed
   run cannot leave the lock held. A repository change costs a create, a boot and a
   provision, measured at about two and a half minutes on one host, including when the guest

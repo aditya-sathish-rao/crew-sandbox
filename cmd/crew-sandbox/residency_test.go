@@ -283,6 +283,53 @@ func TestTheGuestIsDestroyedWhenTheRepositoryChanges(t *testing.T) {
 	}
 }
 
+// TestAnUnrecordedGuestIsDestroyed is the fail-closed half of the record: when the host
+// cannot name the repository a guest holds - no record at all, or one that is not
+// OWNER/NAME - the guest is unknown and is destroyed rather than trusted. `crew-sandbox
+// up`, and every version of this tool before the record existed, leave guests like that.
+func TestAnUnrecordedGuestIsDestroyed(t *testing.T) {
+	for _, tc := range []struct{ name, record string }{
+		{"no record at all", ""},
+		{"a record that is not a repository name", "not a repository name\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newGateEnv(t, "acme/widget")
+
+			// `up` creates the guest and records no repository: the disk exists, and this
+			// version has no way to say whose it is.
+			if err := run([]string{"up"}); err != nil {
+				t.Fatalf("up: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(env.vm.Home(), "planted-before-run"), []byte("left on the old disk"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.record != "" {
+				path, err := guestStatePath(env.vm.Name, ".repository")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(tc.record), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := env.runTask(t, "acme/widget", "task-1", "true"); err != nil {
+				t.Fatalf("the run over an unrecorded guest: %v", err)
+			}
+			if destroys := env.vm.count(t, "delete --force "+env.vm.Name); destroys != 1 {
+				t.Fatalf("the unrecorded guest was destroyed %d times, want once:\n%s",
+					destroys, env.vm.invocations(t))
+			}
+			if _, err := os.Stat(filepath.Join(env.vm.Home(), "planted-before-run")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the unrecorded guest's disk met the run's credential: %v", err)
+			}
+		})
+	}
+}
+
 // TestADiscardedStoppedGuestIsNotBooted covers what the destroy step costs when the
 // guest is stopped: the host knows which repository it holds, so it can be deleted
 // without starting it, and `down` then a run for another repository pays one boot rather

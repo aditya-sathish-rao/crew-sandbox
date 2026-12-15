@@ -140,19 +140,26 @@ A task is also one resident at a time, and the guest belongs to one repository a
 task holds it; the kernel releases that lock when its holder exits, including a crash, so
 there is no stale lock to clear by hand. And a repository-mode run destroys the guest
 before it installs the run's credential whenever the guest holds a different repository
-than the one the run is for. The guest's disk is where a task leaves processes, clones and
-git configuration, and the next task's fetch and push would run them with its fresh token
-(SECURITY.md 3.9). Which repository the guest holds is kept on the host, keyed by instance
-name, so a task inside the guest cannot forge it, and a stopped guest that holds another
-repository is deleted without being booted first. A repeat run of the same repository
-keeps the guest and costs nothing for this; the first run after a repository change pays
-a create, a boot and a provision, about two and a half minutes on one host even after
-`down`, and prints which repository it is discarding first.
+than the one the run is for, or whenever the host cannot say which repository it holds.
+The guest's disk is where a task leaves processes, clones and git configuration, and the
+next task's fetch and push would run them with its fresh token (SECURITY.md 3.9). Which
+repository the guest holds is kept on the host, keyed by instance name, so a task inside
+the guest cannot forge it, and a stopped guest that holds another repository is deleted
+without being booted first. A record that is missing, unreadable or not `OWNER/NAME` is
+unknown, and an unknown guest is destroyed rather than trusted. That is what happens to a
+guest `crew-sandbox up --workspace ... --writable` made, and to one an older version of
+this tool left: nothing names what its disk belongs to, so the guest, its disk and any
+workspace mount attached to it go, and a fresh unmounted guest takes its place. A repeat
+run of the same repository keeps the guest and costs nothing for this; the first run after
+a repository change pays a create, a boot and a provision, about two and a half minutes on
+one host even after `down`, and prints which repository it is discarding first.
 
 Repository mode needs a guest created from the current `lima.yaml`, because that is what
-installs `git` and the guest-wide identity a commit needs. A guest that already carries a
-workspace mount is refused: Lima fixes mounts at creation, so that mount cannot be taken
-away and the run would keep a host directory attached.
+installs `git` and the guest-wide identity a commit needs. A guest the host records as
+holding this repository and that also carries a workspace mount is refused: Lima fixes
+mounts at creation, so the mount cannot be taken away, and keeping that guest would leave
+a host directory attached. A guest with no usable record is not refused; it is destroyed
+and replaced as above, because this version cannot tell what its disk belongs to.
 
 ### What `down` and `destroy` do to the clone
 
@@ -165,9 +172,10 @@ The clone lives on the guest's disk, like everything else the agent produces.
   rather than discarding them.
 - `crew-sandbox destroy` deletes the VM and its disk. The clone, its history and anything
   unpushed are gone. What was pushed is on the remote under `agent/<task>`.
-- A `run` destroys the guest itself when the repository changes, before it installs the
-  run's token, and says which repository it is discarding. A repeat run of the same
-  repository does not, and keeps the disk as it was.
+- A `run` destroys the guest itself when the repository changes, or when the host has
+  no usable record of which repository the guest holds, before it installs the run's
+  token, and says which repository it is discarding. A repeat run of the same repository
+  does not, and keeps the disk as it was.
 
 Review is where the boundary ends, and in this mode it is also the only way code reaches
 you. An `agent/<task>` branch is still code: merging it is a decision to run it, and it
