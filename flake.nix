@@ -51,7 +51,12 @@
       # needs a running VM, the operator's secrets and outbound network, so
       # `crew-sandbox check` runs them.
       checks = forAllSystems (pkgs: {
-        unit = pkgs.callPackage ./nix/checks/unit.nix { };
+        unit = pkgs.callPackage ./nix/checks/unit.nix {
+          # The guest model in the repository-mode tests finds the processes a guest started
+          # through the machine's own `ps -E`, and a Nix build cannot exec /bin/ps: the
+          # sandbox refuses it. Linux needs nothing here - the model reads /proc.
+          ps = pkgs.lib.optionals pkgs.stdenv.isDarwin [ pkgs.unixtools.ps ];
+        };
         selftest = pkgs.callPackage ./nix/checks/selftest.nix {
           crew-sandbox = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
           guest = pkgs.callPackage ./nix/checks/guest.nix { inherit nixpkgs home-manager; };

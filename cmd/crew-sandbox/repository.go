@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -167,7 +168,7 @@ func runInRepository(
 		}
 	}()
 
-	if err := g.Start(); err != nil {
+	if err := startGuestForRepository(g, repo); err != nil {
 		return err
 	}
 	started = true
@@ -202,6 +203,137 @@ func runInRepository(
 	default:
 		return pushErr
 	}
+}
+
+// startGuestForRepository starts the guest, and makes sure everything on its disk
+// belongs to this repository before this run's credential is handed to it.
+//
+// The guest is one VM with one disk and one home directory, and it outlives the run.
+// That is what makes a repeat run of the same repository cheap, and it is also the
+// exposure: state one task leaves behind - a git hook or a credential helper in a
+// leftover clone, the home directory's own git config or login profile, a background
+// process that outlived its command - is met by the next task's fetch and push, with
+// that task's fresh token already on disk. Destroying the guest whenever the repository
+// changes is the stopgap that closes it: the guest that held the other repository, its
+// disk and every process in it are gone before this run's token reaches the guest.
+//
+// What it does not close is a second task in the same repository, because that guest
+// deliberately survives a repeat run. Per-task users and the bundle-based transfer close
+// that, and are separate work; SECURITY.md names the gap.
+//
+// The record of which repository the guest holds is the host's, keyed by instance name
+// in the per-user config directory. It is not the guest's, because a task runs as agent
+// inside the VM and could otherwise forge the answer and keep the disk it is about to
+// hand the next task's credential to. A record that is missing, unreadable or not a
+// repository name is unknown, and an unknown guest is destroyed rather than trusted:
+// a guest created by `up` or by an older version of this tool holds state whose owner
+// this version cannot name. A guest that does not exist yet is fresh by definition and
+// is not destroyed, and a stopped guest that holds another repository is deleted
+// without being booted first, so a repository change costs one boot, not two. The cost
+// is one create, boot and provision the first time a repository is used, and nothing on
+// a repeat run of the same repository.
+func startGuestForRepository(g lima.Guest, repo string) error {
+	held, err := readGuestRepository(g.Name)
+	if err != nil {
+		return err
+	}
+	// Read the status before Start: an instance that did not exist has not been created
+	// yet, and whether the guest exists decides whether there is a disk to discard.
+	// A list failure is an error rather than "missing", because skipping the discard for
+	// a guest that is still there is exactly the exposure this function closes.
+	status, err := g.Status()
+	if err != nil {
+		return fmt.Errorf(
+			"run: the guest %s could not be inspected, so this run cannot tell whether its disk belongs to %s: %w",
+			g.Name, repo, err,
+		)
+	}
+	if held == repo {
+		return g.Start()
+	}
+	if status != lima.StatusUnknown {
+		// Said before it happens, because this discards a disk: a clone of the other
+		// repository and anything in it that was never pushed go with it.
+		fmt.Fprintf(os.Stderr,
+			"crew-sandbox: destroying the guest: it held %s and this run is for %s, so its disk, its clones and any unpushed work in them go with it\n",
+			describeHeldRepository(held), repo,
+		)
+		if err := g.Destroy(); err != nil {
+			return fmt.Errorf(
+				"run: the guest holds %s and could not be destroyed, so this run would meet its state with a fresh credential: %w",
+				describeHeldRepository(held), err,
+			)
+		}
+		if err := clearGuestRepository(g.Name); err != nil {
+			return err
+		}
+	}
+	if err := g.Start(); err != nil {
+		return err
+	}
+	return recordGuestRepository(g.Name, repo)
+}
+
+// describeHeldRepository renders what the host records for a message. A guest with no
+// record is not one that held nothing; it is one whose state has no owner this version
+// can name, and saying so is more honest than reporting it empty.
+func describeHeldRepository(held string) string {
+	if held == "" {
+		return "no recorded repository"
+	}
+	return held
+}
+
+// readGuestRepository is the repository the guest's disk belongs to, or "" when the
+// host records none. The record is the host's, never the guest's: a task runs as agent
+// inside the VM and cannot write this file, so it cannot turn the destroy guard off for
+// a repository it does not hold. A record that is missing, unreadable or not a
+// repository name is unknown, and unknown is destroyed rather than trusted.
+func readGuestRepository(name string) (string, error) {
+	path, err := guestStatePath(name, ".repository")
+	if err != nil {
+		return "", err
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return "", nil
+	}
+	held := strings.TrimSpace(string(body))
+	if !repositoryPattern.MatchString(held) {
+		return "", nil
+	}
+	return held, nil
+}
+
+// recordGuestRepository records the repository the guest holds. A run that cannot
+// record it is refused: the next run would have no way to tell whether the disk it is
+// about to hand a credential to belongs to this repository, and guessing there is the
+// exposure this file exists to close.
+func recordGuestRepository(name, repo string) error {
+	path, err := guestStatePath(name, ".repository")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("run: the host directory for the guest's repository record: %w", err)
+	}
+	if err := os.WriteFile(path, []byte(repo+"\n"), 0o600); err != nil {
+		return fmt.Errorf("run: the host file %s could not record that the guest holds %s, so the next run could not tell what its disk belongs to: %w", path, repo, err)
+	}
+	return nil
+}
+
+// clearGuestRepository forgets which repository the guest held, for when the guest has
+// been destroyed.
+func clearGuestRepository(name string) error {
+	path, err := guestStatePath(name, ".repository")
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("the guest's repository record %s: %w", path, err)
+	}
+	return nil
 }
 
 // requireRepository refuses a run whose broker is unreachable or whose repository it

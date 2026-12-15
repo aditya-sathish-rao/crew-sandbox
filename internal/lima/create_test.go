@@ -17,7 +17,12 @@ func fakeCreatingLimactl(t *testing.T) (binary, logPath string) {
 	script := `#!/bin/sh
 echo "$1" >> "` + logPath + `"
 case "$1" in
-  list) exit 1 ;;
+  list)
+    case "$2" in
+      --format) printf '' ;;
+      *) exit 1 ;;
+    esac
+    ;;
   *) exit 0 ;;
 esac
 `

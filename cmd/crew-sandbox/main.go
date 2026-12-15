@@ -136,6 +136,18 @@ pull request. It refuses to start when the broker is unreachable or the reposito
 not on the broker's allowlist, and it takes one repository: one token, one repository,
 one branch.
 
+A run is the only task in the guest at a time: run, down and destroy take an exclusive lock
+on it and refuse while another task is resident. The kernel releases that lock when its
+holder exits, including a crash, so there is no stale lock to clear. A repository-mode run
+also destroys the guest before it installs the run's credential whenever the guest holds a
+different repository than the one the run is for, or whenever the host has no usable
+record of which repository it holds: a record that is missing, unreadable or not
+OWNER/NAME is unknown, and an unknown guest is destroyed rather than trusted, including
+one that up --workspace ... --writable created. The guest's disk is where a task leaves
+processes, clones and git configuration, and the next task's fetch and push would run them
+with its fresh token. A repeat run of the same repository keeps the guest, and the first
+run after a repository change pays a create, a boot and a provision.
+
 The model gateway has no hardcoded vendor: it forwards to whatever --model-upstream
 names and authenticates with the secret --model-key-env names. It speaks the
 OpenAI-compatible surface only - GET /models and POST /chat/completions, with
@@ -468,6 +480,15 @@ func cmdRun(ctx context.Context, args []string) error {
 	if len(argv) == 0 {
 		return errors.New("run: no command given; use `crew-sandbox run --repository OWNER/NAME -- COMMAND`")
 	}
+	// The guest is one machine with one home directory and one credential at a time, so
+	// a run is the only task resident in it. The lock is taken before anything touches
+	// the guest and released on every way out of this command, including the deferred
+	// teardown a repository-mode run does. See residency.go.
+	lock, err := lockGuest("run", f.name)
+	if err != nil {
+		return err
+	}
+	defer releaseGuest(lock)
 	if len(repositories) > 0 {
 		// The broker authenticates its caller with the socket's ownership and mode, so
 		// the socket path is the whole address. An empty flag takes the same per-user
@@ -563,6 +584,14 @@ func cmdDown(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Stopping the guest interrupts whatever is resident in it, so it takes the same
+	// lock a run does: an operator who stops the guest underneath a task destroys that
+	// task's work. Killing the run releases the lock, and that is the way through.
+	lock, err := lockGuest("down", g.Name)
+	if err != nil {
+		return err
+	}
+	defer releaseGuest(lock)
 
 	// Stop before revoking: a token minted while the guest is still up would
 	// otherwise survive the sweep. Revoke even if the stop fails, because a
@@ -613,7 +642,17 @@ func cmdDestroy(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Destroying the guest discards a resident task's disk, so it takes the lock a run
+	// does and refuses while one holds it.
+	lock, err := lockGuest("destroy", g.Name)
+	if err != nil {
+		return err
+	}
+	defer releaseGuest(lock)
 	if err := g.Destroy(); err != nil {
+		return err
+	}
+	if err := clearGuestRepository(g.Name); err != nil {
 		return err
 	}
 	fmt.Printf("crew-sandbox: %s is destroyed\n", g.Name)

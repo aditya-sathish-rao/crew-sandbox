@@ -710,15 +710,36 @@ func TestRepositoryModeRefusesAMintTheBrokerRejects(t *testing.T) {
 func TestRepositoryModeRefusesAnInstanceWithAMount(t *testing.T) {
 	// An instance created with a workspace keeps that mount for its whole life, so
 	// repository mode must refuse rather than run with a host directory still attached.
+	// The host records that it belongs to this repository, so the guest is kept and the
+	// mount check is what refuses it rather than the destroy-and-replace path.
 	dir := t.TempDir()
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
 	fakeGit(t)
-	fakeLimactl(t, mountJSON(t, dir, false))
+	logPath := fakeLimactl(t, mountJSON(t, dir, false))
 	broker := newFakeBroker(t, "acme/widget")
+	record, err := guestStatePath("crew-sandbox", ".repository")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(record), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(record, []byte("acme/widget\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-	err := run([]string{"run", "--repository", "acme/widget", "--broker-socket", broker.socketPath(t), "--", "true"})
+	err = run([]string{"run", "--repository", "acme/widget", "--broker-socket", broker.socketPath(t), "--", "true"})
 	if !errors.Is(err, lima.ErrMountsNotApplied) {
 		t.Fatalf("repository mode ran against an instance with a mount: %v", err)
+	}
+	logged, readErr := os.ReadFile(logPath)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		t.Fatal(readErr)
+	}
+	if strings.Contains(string(logged), "delete") {
+		t.Fatalf("a guest recorded as holding this repository was destroyed instead of refused:\n%s", logged)
 	}
 }
 
