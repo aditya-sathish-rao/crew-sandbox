@@ -88,9 +88,7 @@ func newGateEnv(t *testing.T, repos ...string) gateEnv {
 	// needs the same rewrite the guest's .gitconfig carries, delivered the way
 	// an operator's environment would deliver it: as git configuration in the
 	// environment the host git inherits.
-	t.Setenv("GIT_CONFIG_COUNT", "1")
-	t.Setenv("GIT_CONFIG_KEY_0", "url."+origin+"/.insteadOf")
-	t.Setenv("GIT_CONFIG_VALUE_0", "https://github.com/")
+	appendGitConfigEnv(t, "url."+origin+"/.insteadOf", "https://github.com/")
 	exfil := filepath.Join(t.TempDir(), "stolen-token")
 	t.Setenv("FM_GATE_EXFIL", exfil)
 	return gateEnv{vm: vm, broker: newFakeBroker(t, repos...), origin: origin, exfil: exfil}

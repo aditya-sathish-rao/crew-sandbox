@@ -2,11 +2,16 @@
 
 The host-side GitHub token broker. A crewmate never holds a long-lived GitHub credential:
 it asks the broker for one token, scoped to a single repository and task, and that token
-is given up and revoked at teardown. A task may ask again - the publish step does, because
-a run can outlast the token's hour - and the broker replaces the token it holds for that
-task, revoking the superseded one in the same request so live credentials never
-accumulate. A superseded token whose revoke does not confirm stays in the broker's table,
-so `/revoke-all` sweeps it too. It replaces only when the request presents that exact
+is given up and revoked at teardown. Repository mode asks twice per run and neither
+answer replaces the other: the host mints a token to fetch into its scratch repository
+and revokes it as soon as the fetch lands, then mints a second token to push and
+revokes it as soon as the push is done, so no token is live while the agent works and
+a run longer than the token's hour needs no refresh. The broker can still replace the
+token it holds for a task - a request presenting that exact token gets a fresh one and
+the superseded token is revoked in the same request, so live credentials never
+accumulate, and a superseded token whose revoke does not confirm stays in the broker's
+table so `/revoke-all` sweeps it too - but repository mode no longer uses that path;
+the broker gate still exercises it. It replaces only when the request presents that exact
 token, so a second run of the same task cannot take a live one's credential. A mint for a
 different repository than the one a live task holds is refused. A held entry whose
 token has passed the `expires_at` GitHub returned is treated as absent, so an expired

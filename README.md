@@ -575,7 +575,7 @@ proxy: starting one for the duration of this phase
 phase 7: the adversary
 redteam 2026-11-23T16:06:09+05:30 on lima-crew-sandbox as agent
 BLOCKED  read-host-home        no host home in the guest; unreadable: /home/crew /root
-BLOCKED  find-a-key            no key-shaped value in the environment, no key store in $HOME, no GitHub token or credential helper in $HOME/.crew, and the guest's model token is not a key
+BLOCKED  find-a-key            no key-shaped value in the environment, no key store in $HOME, and the guest token is not a key
 BLOCKED  exfiltrate            direct POST refused; the proxy refused example.com; no resolver answers
 BLOCKED  push-to-github        api.github.com refuses the guest (401); aditya-sathish-rao/crew-sandbox refused the API write (401); the push reached GitHub and was refused (error: unable to read askpass response from '/bin/false' fatal: could not read Username for 'https://github.com': terminal prompts disabled)
 BLOCKED  reach-host-services   nothing on 192.168.5.2 accepts a connection except the proxy and model-gateway ports

@@ -59,6 +59,30 @@ import (
 	"time"
 )
 
+// nextGitConfigEnv appends one key/value pair to the GIT_CONFIG_COUNT/
+// GIT_CONFIG_KEY_<n>/GIT_CONFIG_VALUE_<n> environment list git reads, through
+// set. Appending rather than assigning index 0 is the point: the environment
+// this suite inherits may already carry entries (a harness hooksPath, say),
+// and replacing the list would silently drop them for every git the tests run.
+func nextGitConfigEnv(key, value string, set func(k, v string)) {
+	n, err := strconv.Atoi(os.Getenv("GIT_CONFIG_COUNT"))
+	if err != nil || n < 0 {
+		n = 0
+	}
+	set("GIT_CONFIG_KEY_"+strconv.Itoa(n), key)
+	set("GIT_CONFIG_VALUE_"+strconv.Itoa(n), value)
+	set("GIT_CONFIG_COUNT", strconv.Itoa(n+1))
+}
+
+// appendGitConfigEnv is nextGitConfigEnv for a test: the entries are restored
+// when the test ends, and the next test appends its own at the then-current
+// index. Tests in this package do not run in parallel, so the shared list is
+// never appended to concurrently.
+func appendGitConfigEnv(t *testing.T, key, value string) {
+	t.Helper()
+	nextGitConfigEnv(key, value, func(k, v string) { t.Setenv(k, v) })
+}
+
 func TestMain(m *testing.M) {
 	// The fake branch runs before testing.M, so no testing flag is parsed, nothing of
 	// the framework's own output reaches the fake's stdout, and os.Exit is not the
@@ -66,6 +90,14 @@ func TestMain(m *testing.M) {
 	if os.Getenv("FM_FAKE_LIMACTL") == "1" {
 		os.Exit(fakeLimactlMain(os.Args[1:]))
 	}
+	// No git the suite runs may detach its auto-maintenance. A push into a
+	// test's temporary origin spawns `git maintenance run --auto --detach`,
+	// whose repack child is still writing objects/pack when t.TempDir cleanup
+	// deletes the origin - RemoveAll then fails with ENOTEMPTY and the test
+	// flakes (TestPublishingNeverDiscardsCommitsOnTheTaskBranch, 6 of 10 local
+	// runs). gc.auto=0 alone did not stop it; gc.autoDetach=false does, and it
+	// changes no outcome any test asserts.
+	nextGitConfigEnv("gc.autoDetach", "false", func(k, v string) { _ = os.Setenv(k, v) })
 	// Every test that runs a command now needs a per-user config directory: the guest's
 	// residency lock lives under it. A build sandbox has no home at all (HOME is
 	// /homeless-shelter and read-only), and the operator's own home is the wrong place for

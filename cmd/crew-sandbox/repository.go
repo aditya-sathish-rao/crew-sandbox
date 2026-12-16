@@ -416,14 +416,16 @@ func fetchScratch(ctx context.Context, brokerSocket, repo, task string) (*scratc
 	if err != nil {
 		return fail(fmt.Errorf("run: the broker would not mint a token for %s: %w", repo, err))
 	}
+	// Revoked on every way out, immediately after the mint and exactly as
+	// publishBundle does: the write below can fail too, and a token this
+	// function minted must not outlive it on any path.
+	defer revokeTaskToken(brokerSocket, task)
 	if err := writeHostCredential(scratch, minted.Token); err != nil {
 		return fail(err)
 	}
 	if _, err := hostGit(scratch, "", "-c", "credential.helper=", "-c", "credential.helper="+hostHelperPath(scratch), "clone", "--bare", "--quiet", repositoryURL(repo), scratch.bare); err != nil {
-		revokeTaskToken(brokerSocket, task)
 		return fail(fmt.Errorf("run: the host could not fetch %s into its scratch repository: %w", repo, err))
 	}
-	revokeTaskToken(brokerSocket, task)
 	refs, err := hostGit(scratch, scratch.bare, "for-each-ref", "--format=%(refname)", "refs/heads")
 	if err != nil {
 		return fail(fmt.Errorf("run: the host could not read what it fetched for %s: %w", repo, err))
@@ -762,7 +764,10 @@ chmod "$3" "$dir/$2"
 // so the checks below read origin as the host fetched it at the start of this
 // run. The clone records which repository it is of in its own config
 // (crew.repository): a task id names one work area, so a clone of another
-// repository under this task id is refused rather than fetched over.
+// repository under this task id is refused rather than fetched over. A clone
+// made by the pre-bundle tool has no crew.repository, only an https remote
+// URL; exactly that URL for this repository is accepted as its record and
+// migrated in place, so a kept guest upgrades on its first bundle run.
 const prepareScript = `set -eu
 repo=$1
 task=$2
@@ -780,8 +785,21 @@ head=""
 pushed=""
 if [ -d "$work/.git" ]; then
   recorded=$(git -C "$work" config --local --get crew.repository || true)
+  legacy_url=""
+  if [ -z "$recorded" ]; then
+    # A clone the pre-bundle tool made has no crew.repository: it cloned over
+    # https with a token in the guest. Its remote URL is the only record it
+    # carries, so accept exactly the URL for this repository as that record
+    # and migrate the clone by writing crew.repository now - a one-time
+    # upgrade, not a silent refusal on the first bundle run of a kept guest.
+    legacy_url=$(git -C "$work" config --get remote.origin.url || true)
+    if [ "$legacy_url" = "https://github.com/$repo.git" ]; then
+      recorded=$repo
+      git -C "$work" config --local crew.repository "$repo"
+    fi
+  fi
   if [ "$recorded" != "$repo" ]; then
-    refuse "the clone in $work is of ${recorded:-no repository}, not $repo: a task id names one work area and one branch, so run $repo with a new task id"
+    refuse "the clone in $work is of ${recorded:-${legacy_url:-no repository}}, not $repo: a task id names one work area and one branch, so run $repo with a new task id"
   fi
   pushed=$(git -C "$work" config --local --get crew.pushed || true)
   if [ -n "$bundle" ]; then

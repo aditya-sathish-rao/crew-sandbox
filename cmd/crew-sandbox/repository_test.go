@@ -2113,6 +2113,75 @@ func TestPrepareScriptInitializesAnEmptyRepository(t *testing.T) {
 	}
 }
 
+// TestPrepareScriptAcceptsALegacyCloneFromTheTokenPath covers the upgrade of a
+// guest a pre-bundle version left behind: its clone has no crew.repository
+// config, only the https remote URL it cloned with a token in the guest. That
+// exact URL for this repository is accepted as the clone's record and migrated
+// by writing crew.repository, so a kept guest upgrades on its first bundle run
+// instead of refusing its own clone as foreign. A legacy clone of another
+// repository is still refused, naming the URL it carries.
+func TestPrepareScriptAcceptsALegacyCloneFromTheTokenPath(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the prepare script has nothing to run against")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	gitIn(t, gitBin, "", "config", "--global", "user.name", "tester")
+	gitIn(t, gitBin, "", "config", "--global", "user.email", "tester@example.com")
+	gitIn(t, gitBin, "", "config", "--global", "init.defaultBranch", "main")
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
+	seed := t.TempDir()
+	gitIn(t, gitBin, seed, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "README.md")
+	gitIn(t, gitBin, seed, "commit", "--quiet", "-m", "seed")
+	gitIn(t, gitBin, seed, "remote", "add", "origin", origin)
+	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
+	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
+	gitIn(t, gitBin, "", "config", "--global", "--add", "url."+origin+".insteadOf", "https://github.com/acme/other.git")
+
+	// The legacy shapes: cloned over https (the stored URL is the https one,
+	// insteadOf only rewrites the transport) and no crew.repository anywhere.
+	work := filepath.Join(home, "work", "task-1")
+	gitIn(t, gitBin, "", "clone", "--quiet", "https://github.com/acme/widget.git", work)
+	if got := strings.TrimSpace(gitIn(t, gitBin, work, "config", "--get", "remote.origin.url")); got != "https://github.com/acme/widget.git" {
+		t.Fatalf("the legacy clone's origin is %q, want the https URL the old tool cloned", got)
+	}
+	// git config exits 1 for a missing key, which gitIn would treat as a
+	// failure, so this probe runs the command itself: a legacy clone answers
+	// with failure and no value.
+	probe := exec.Command(gitBin, "-C", work, "config", "--local", "--get", "crew.repository")
+	if out, err := probe.CombinedOutput(); err == nil {
+		t.Fatalf("the legacy clone already has crew.repository %q", strings.TrimSpace(string(out)))
+	}
+
+	guestBundle(t, gitBin, origin, "task-1")
+	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
+		t.Fatalf("prepareScript refused a legacy clone of this repository: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(gitIn(t, gitBin, work, "config", "--local", "--get", "crew.repository")); got != "acme/widget" {
+		t.Fatalf("the legacy clone was not migrated: crew.repository = %q, want acme/widget", got)
+	}
+
+	// A legacy clone of another repository under a different task id is refused
+	// by its URL, the only record it carries.
+	other := filepath.Join(home, "work", "task-2")
+	gitIn(t, gitBin, "", "clone", "--quiet", "https://github.com/acme/other.git", other)
+	guestBundle(t, gitBin, origin, "task-2")
+	out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-2")
+	if err == nil {
+		t.Fatalf("prepareScript reused a legacy clone of acme/other for acme/widget: %s", out)
+	}
+	if !strings.Contains(out, "https://github.com/acme/other.git") || !strings.Contains(out, "acme/widget") {
+		t.Fatalf("the refusal does not name the legacy URL and the requested repository: %s", out)
+	}
+}
+
 func TestCheckRefusesTwoModesAtOnce(t *testing.T) {
 	// The guest phase asserts on one setup or the other. Being told both would let a
 	// gate run that proves neither, so the refusal comes before any gate is staged.
