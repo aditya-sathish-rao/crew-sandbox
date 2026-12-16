@@ -54,11 +54,19 @@ that gap has consequences below.
 
 `launchd.user.agents`, as the operator, inside the GUI session.
 
-- **Unattended boot** — not supported by the shape. Services start at login; nobody logs in,
-  nothing runs, and the key read still needs a human unless the operator enrolled a
-  Temporary Access Grant. Automatic sign-in is what puts a session there; it is a host
-  setting, not part of this choice ([`darwin-module.md`](darwin-module.md)).
-- **The key** — the prompt is answerable, and a Temporary Access Grant can bind to the job.
+- **Unattended boot** - not supported by the shape. Services start at login; nobody logs in,
+  nothing runs, and the key read still needs a human. A Temporary Access Grant does not
+  change that: it excludes the Direct Secret Gate that plain `av inject` uses, and it
+  lasts an initial ten active minutes bound to one tool-specific gate, one verified
+  launcher and one agent task (Automic Vault docs: `authorization.md` section
+  "Temporary Access Grants"; `domain-language.md` sections "Temporary Access Grant"
+  and "Direct Secret Gate"). Automatic sign-in is what puts a session there; it is a
+  host setting, not part of this choice ([`darwin-module.md`](darwin-module.md)).
+- **The key** - the prompt is answerable, and no Temporary Access Grant stands in for
+  that answer. Plain `av inject` goes through the Direct Secret Gate (the gate for
+  direct `av inject` requests, default Approval Required; `domain-language.md`
+  section "Direct Secret Gate"), and Temporary Access Grants exclude that gate
+  (`authorization.md` section "Temporary Access Grants").
 - **Failure direction** — closed, not open: no proxy means the guest has no egress at all.
 - **Evidence** — measured, and evaluated in CI.
 
@@ -151,8 +159,12 @@ different reasons to stay up, and those reasons point the same way.
   `verify/gates/check.sh` already does: start by port if free, reap by port on exit. That
   pattern is correct there and should stay there.
 - **The real lever is policy, not domain.** What would make a boot-time read possible is
-  `av bless --endorse-launcher` against the wrapper nix already generates, or a Temporary
-  Access Grant bound to it. That belongs to the operator, and it is the only thing that turns
+  `av bless --endorse-launcher` against the wrapper nix already generates. A Temporary
+  Access Grant is not an alternative route to it: grants exclude the Direct Secret Gate
+  that plain `av inject` uses, and last an initial ten active minutes bound to one
+  tool-specific gate, one verified launcher and one agent task (Automic Vault docs:
+  `authorization.md` section "Temporary Access Grants"; `domain-language.md` section
+  "Temporary Access Grant"). That belongs to the operator, and it is the only thing that turns
   "daemon" from unchosen into choosable.
 
 ## Open follow-ups

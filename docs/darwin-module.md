@@ -54,9 +54,15 @@ Two consequences follow, and they are the whole answer to step 6:
    either blocks until it times out or never happens. The service would come up with no key
    and the model gateway would be disabled with no obvious cause.
 2. **A `LaunchAgent` can.** It runs as the operator inside the GUI session, so the prompt
-   lands on a desktop where someone can answer it, and the vault can bind a Temporary
-   Access Grant to that job. This is the narrowest shape that works rather than a
-   compromise.
+   lands on a desktop where someone can answer it. No Temporary Access Grant can stand
+   in for that answer here, and none should be looked for: plain `av inject` goes through
+   the Direct Secret Gate (the gate for direct `av inject` requests, default Approval
+   Required), and Temporary Access Grants exclude that gate. A grant binds to one
+   tool-specific gate, one verified launcher and one agent task, for an initial ten
+   active minutes - it never covered this job (Automic Vault docs: `domain-language.md`
+   sections "Direct Secret Gate" and "Temporary Access Grant"; `authorization.md`
+   section "Temporary Access Grants"). This is the narrowest shape that works rather
+   than a compromise.
 
 ## What this costs, stated plainly
 
@@ -66,9 +72,11 @@ Two consequences follow, and they are the whole answer to step 6:
   change it is automatic sign-in, which
   [`github:kunchenguid/headless`](https://github.com/kunchenguid/headless) configures and
   [the section below](#the-headless-host-belongs-to-another-flake) explains the cost of.
-- A first start after login needs a human click unless the operator has enrolled the agent
-  and granted it a Temporary Access Grant. The module's `KeepAlive` waits 30 seconds
-  between restarts so a slow prompt is not mistaken for a crash loop.
+- A first start after login needs a human click; a Temporary Access Grant cannot cover
+  it, because grants exclude the Direct Secret Gate that plain `av inject` uses
+  (`domain-language.md` sections "Direct Secret Gate" and "Temporary Access Grant").
+  The module's `KeepAlive` waits 30 seconds between restarts so a slow prompt is not
+  mistaken for a crash loop.
 - Approving a root daemon would need a vault policy that authorizes an exact signed
   executable with no human in the loop. That is a decision for the operator, not something
   this repository should arrange silently.

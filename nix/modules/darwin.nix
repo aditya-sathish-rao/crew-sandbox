@@ -18,8 +18,13 @@
 #
 # So a `LaunchAgent` in the operator's own GUI session is the narrowest thing that
 # works: it runs as the operator, so a vault prompt lands on a desktop where a
-# human can answer it and can be granted a Temporary Access Grant bound to the
-# job. A `LaunchDaemon` would run as root before login and simply fail.
+# human can answer it. A Temporary Access Grant cannot stand in for that answer
+# here: plain `av inject` (what `internal/vault` runs) goes through the Direct
+# Secret Gate, and grants exclude that gate - they bind to one tool-specific
+# gate, one verified launcher and one agent task, for an initial ten active
+# minutes (Automic Vault docs: `domain-language.md` "Direct Secret Gate" and
+# "Temporary Access Grant"; `authorization.md` "Temporary Access Grants").
+# A `LaunchDaemon` would run as root before login and simply fail.
 #
 # The cost is stated rather than hidden: the services start at login, so a Mac
 # that reboots unattended has no egress proxy until someone logs in, unless
