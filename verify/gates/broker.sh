@@ -275,8 +275,10 @@ fi
 # API probes above prove the token's scope; this proves the operation repository mode
 # actually performs, through git. The token reaches git through a credential helper rather
 # than an argv, so it stays out of the process list's arguments; this gate's helper reads
-# it from the environment, which the same user can still see, where the guest's helper
-# reads a 0600 file.
+# it from the environment, which the same user can still see, where repository mode's
+# host helper reads a 0600 file in its scratch directory - and no helper exists in
+# the guest at all, because the guest's clone and push are bundles, not git
+# transports.
 push_branch="agent/${task}-push"
 pushed=0
 push_dir=$(mktemp -d)

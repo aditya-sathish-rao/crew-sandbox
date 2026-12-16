@@ -184,21 +184,59 @@ func (b *fakeBroker) revokedTokens() []string {
 	return append([]string(nil), b.revoked...)
 }
 
-// fakeGit puts a git on PATH that records its argv and answers the read-only
-// questions the push step asks: the branch the clone is on, a task branch that exists
-// only once it was created, no remote-tracking ref of that name, no stash, nothing
-// dirty, one commit to push. It returns the directory holding it.
+// fakeGit puts a git on PATH that records its argv and answers the questions both
+// sides of the bundle path ask: on the host, the bare clone, the bundle made for
+// the guest, the bundle read back and the one push; in the guest, the clone made
+// from the bundle, the branch created on it, no remote-tracking ref of that
+// name, no stash, nothing dirty, one commit to publish, and a bundle naming the
+// task branch written to stdout. It returns the directory holding it.
+//
+// The credential a host clone or push presents is read from the token file beside
+// the helper named in argv - the helper lives in the host's scratch directory, so
+// what is recorded proves the push ran on the host with the host's token, and a
+// guest git, which is never given a helper, records nothing.
 func fakeGit(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> "$FM_FAKE_GIT_LOG"
+presented=""
+for a in "$@"; do
+  case "$a" in credential.helper=*) helper=${a#credential.helper=} ;; esac
+done
+if [ -n "${helper:-}" ] && [ -r "$(dirname "$helper")/token" ]; then
+  presented=$(cat "$(dirname "$helper")/token")
+fi
 case " $* " in
   *" clone "*)
-    # Real git creates the clone directory; the run then starts the command in it, so
-    # the fake has to leave the same directory behind.
+    # Real git creates the clone directory (the host's bare scratch, or the
+    # guest's work area); the run then works in it, so the fake has to leave
+    # the same directory behind.
     eval "target=\${$#}"
     mkdir -p "$target"
+    if [ -n "$presented" ]; then
+      printf '%s\n' "$presented" >> "$FM_FAKE_GIT_LOG.token-clone"
+    fi
+    ;;
+  *" bundle create "*)
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "create" ]; then target=$a; fi
+      prev=$a
+    done
+    eval "last=\${$#}"
+    if [ "$target" = "-" ]; then
+      printf 'fake-bundle %s' "$last"
+    else
+      printf 'fake-bundle' > "$target"
+    fi
+    ;;
+  *" bundle list-heads "*)
+    eval "last=\${$#}"
+    case "$(cat "$last" 2>/dev/null)" in
+      *refs/heads/*) printf '0123456789abcdef0123456789abcdef01234567 %s\n' "$(cat "$last" | cut -d' ' -f2-)" ;;
+      *) printf '0123456789abcdef0123456789abcdef01234567 refs/heads/agent/task-1\n' ;;
+    esac
     ;;
   *" symbolic-ref "*) printf 'refs/heads/agent/%s\n' "${2##*/}" ;;
   *" switch "*" --create "*) : > "$FM_FAKE_GIT_LOG.created" ;;
@@ -206,9 +244,15 @@ case " $* " in
   *" rev-parse "*" refs/stash"*) exit 1 ;;
   *" rev-parse "*) [ -e "$FM_FAKE_GIT_LOG.created" ] || exit 1 ;;
   *" rev-list "*) printf '1\n' ;;
+  *" for-each-ref "*)
+    # Only the host's scratch check is answered: in the guest, listing local
+    # branches must answer nothing extra, or the unpublished-work report
+    # would invent a branch the clone does not have.
+    case " $* " in *scratch.git*) printf 'refs/heads/main\n' ;; esac
+    ;;
+  *" merge-base "*) exit 0 ;;
   *" push "*)
-    # What the push presents: the credential file the helper reads, at push time.
-    { cat "$HOME"/.crew/*/token 2>/dev/null; echo; } >> "$FM_FAKE_GIT_LOG.token"
+    printf '%s\n' "$presented" >> "$FM_FAKE_GIT_LOG.token"
     attempts=$(( $(cat "$FM_FAKE_GIT_LOG.attempts" 2>/dev/null || echo 0) + 1 ))
     echo "$attempts" > "$FM_FAKE_GIT_LOG.attempts"
     if [ "${FM_FAKE_GIT_FAIL_PUSHES:-0}" -ge "$attempts" ]; then
@@ -279,6 +323,16 @@ func (e repositoryRunEnv) gitTokens(t *testing.T) []string {
 	return strings.Fields(string(presented))
 }
 
+// gitCloneTokens is the credential each host clone presented, one per line.
+func (e repositoryRunEnv) gitCloneTokens(t *testing.T) []string {
+	t.Helper()
+	presented, err := os.ReadFile(e.gitLog + ".token-clone")
+	if err != nil {
+		t.Fatalf("git recorded no credential at clone time: %v", err)
+	}
+	return strings.Fields(string(presented))
+}
+
 func TestRepositoryModeClonesAndPushesWithoutAHostMount(t *testing.T) {
 	// The whole point: the guest gets a clone on its own disk, and the change leaves
 	// as a branch. Nothing from the host is mounted, so nothing the agent plants can
@@ -313,13 +367,22 @@ func TestRepositoryModeClonesAndPushesWithoutAHostMount(t *testing.T) {
 
 	git := env.gitArgv(t)
 	for _, want := range []string{
-		"clone --quiet https://github.com/acme/widget.git",
+		// The host fetches into its bare scratch repository...
+		"clone --bare --quiet https://github.com/acme/widget.git",
+		// ...sends a bundle, from which the guest clones...
+		"clone --quiet",
+		"incoming.bundle",
 		"switch --quiet --create agent/task-1",
-		"push --quiet origin refs/heads/agent/task-1:refs/heads/agent/task-1",
+		// ...and the host alone pushes, naming only the task branch, from its
+		// staging ref. No git in the guest is ever asked to push.
+		"push --quiet origin refs/crew/incoming/task-1:refs/heads/agent/task-1",
 	} {
 		if !strings.Contains(git, want) {
-			t.Fatalf("the guest never ran %q; git argv was:\n%s", want, git)
+			t.Fatalf("git never ran %q; git argv was:\n%s", want, git)
 		}
+	}
+	if strings.Contains(git, "push --quiet origin refs/heads/agent/task-1") {
+		t.Fatalf("a push named the task branch as its source, which only a guest-side push would do:\n%s", git)
 	}
 }
 
@@ -340,10 +403,12 @@ func TestRepositoryModeReturnsTheGuestExitStatus(t *testing.T) {
 	}
 }
 
-func TestRepositoryModeKeepsTheTokenOutOfEveryArgv(t *testing.T) {
-	// The token reaches the guest through the credential helper's file, not through an
-	// argv: an argument is visible to every process in the guest, so the only place it
-	// may appear is the 0600 file that is removed at teardown.
+func TestRepositoryModeKeepsTheTokenOutOfEveryArgvAndTheGuest(t *testing.T) {
+	// The token never crosses into the guest at all, in any form: not in an argv
+	// on either side (an argument is visible to every process that can see it),
+	// not in a file in the guest's home, and not in the bundle that seeds the
+	// clone. It exists only in the host scratch directory's 0600 token file,
+	// which the run removes.
 	env := newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
 
@@ -360,40 +425,59 @@ func TestRepositoryModeKeepsTheTokenOutOfEveryArgv(t *testing.T) {
 	if strings.Contains(string(limactl), testToken) {
 		t.Fatalf("the token appeared in a limactl argument:\n%s", limactl)
 	}
-	// And the step that carries it is the agent wrapper, like every other guest command.
+	// And the step that carries the bundle into the guest is the agent wrapper,
+	// like every other guest command.
 	if !strings.Contains(string(limactl), "sudo -n -u agent -H -- bash -c") {
-		t.Fatalf("the credential was written as some other account:\n%s", limactl)
+		t.Fatalf("the bundle was written as some other account:\n%s", limactl)
+	}
+	// Nothing the guest held at any point observable after the run - its home,
+	// the clone included - contains the token.
+	leaked := ""
+	_ = filepath.Walk(env.home, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		body, readErr := os.ReadFile(path)
+		if readErr == nil && strings.Contains(string(body), testToken) {
+			leaked = path
+		}
+		return nil
+	})
+	if leaked != "" {
+		t.Fatalf("the guest held the token in %s", leaked)
 	}
 }
 
-func TestRepositoryModeHandsTheTokenToTheGuestAndTakesItBack(t *testing.T) {
-	// The broker is asked for one token for one task and one repository, the guest can
-	// read it while the command runs, and neither side still holds it afterwards.
+func TestRepositoryModeNeverHandsATokenToTheGuest(t *testing.T) {
+	// While the command runs, the guest holds the bundle it was sent and no token
+	// and no credential helper; afterwards neither side holds a token. The broker
+	// is asked twice - once to fetch on the host before the guest starts, once to
+	// push on the host after it finishes - and both tokens are revoked, so at no
+	// point in the run does a live token exist inside the guest.
 	env := newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
 
-	observed := filepath.Join(env.home, "observed-token")
-	command := "test -x \"$HOME/.crew/task-1/credential.sh\" && cp \"$HOME/.crew/task-1/token\" " + observed
+	observed := filepath.Join(env.home, "observed-bundle")
+	command := "test ! -e \"$HOME/.crew/task-1/token\" && test ! -e \"$HOME/.crew/task-1/credential.sh\" && cp \"$HOME/.crew/task-1/incoming.bundle\" " + observed
 	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "sh", "-c", command}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 
 	got, err := os.ReadFile(observed)
 	if err != nil {
-		t.Fatalf("the guest never saw a token: %v", err)
+		t.Fatalf("the guest never saw the bundle: %v", err)
 	}
-	if string(got) != testToken {
-		t.Fatalf("the guest saw %q, want %q", got, testToken)
+	if !strings.HasPrefix(string(got), "fake-bundle") || strings.Contains(string(got), testToken) {
+		t.Fatalf("the guest saw %q, want the bundle and no token", got)
 	}
 	if _, err := os.Stat(filepath.Join(env.home, ".crew", "task-1")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the credential directory outlived the run: %v", err)
+		t.Fatalf("the bundle directory outlived the run: %v", err)
 	}
 
-	var minted, revoked bool
+	mints := 0
 	for _, request := range broker.seen() {
-		switch {
-		case request.Method == http.MethodPost && request.Path == "/token":
-			minted = true
+		if request.Method == http.MethodPost && request.Path == "/token" {
+			mints++
 			var body map[string]string
 			if err := json.Unmarshal([]byte(request.Body), &body); err != nil {
 				t.Fatalf("the mint body was not json: %v", err)
@@ -401,15 +485,16 @@ func TestRepositoryModeHandsTheTokenToTheGuestAndTakesItBack(t *testing.T) {
 			if body["task"] != "task-1" || body["repo"] != "acme/widget" {
 				t.Fatalf("minted for %+v, want task-1 of acme/widget", body)
 			}
-		case request.Method == http.MethodDelete && request.Path == "/token/task-1":
-			revoked = true
 		}
 	}
-	if !minted {
-		t.Fatal("the run never asked the broker for a token")
+	if mints != 2 {
+		t.Fatalf("the broker minted %d tokens, want the fetch token and the push token", mints)
 	}
-	if !revoked {
-		t.Fatalf("the run never revoked its token; the broker saw %+v", broker.seen())
+	if revoked := broker.revokedTokens(); len(revoked) != 2 {
+		t.Fatalf("the broker revoked %v, want both tokens", revoked)
+	}
+	if held := broker.holding("task-1"); held != "" {
+		t.Fatalf("a token is still live after the run: %q", held)
 	}
 }
 
@@ -470,16 +555,17 @@ func TestRepositoryRunTearsDownOnAHangup(t *testing.T) {
 		t.Fatalf("the run did not stop after a hangup\n%s", output())
 	}
 
-	// Both halves of the teardown: the guest gave the token up, and the broker revoked it.
+	// The teardown's guest half: the bundle directory the run sent in is gone.
+	// There is no token for the broker to revoke on this path - the fetch token
+	// was revoked before the command started, and the publish that follows the
+	// cancelled command mints and revokes its own - so nothing is live in the
+	// broker either.
 	if _, err := os.Stat(filepath.Join(env.home, ".crew", "task-1")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the credential directory outlived a hangup: %v\n%s", err, output())
+		t.Fatalf("the bundle directory outlived a hangup: %v\n%s", err, output())
 	}
-	for _, request := range broker.seen() {
-		if request.Method == http.MethodDelete && request.Path == "/token/task-1" {
-			return
-		}
+	if held := broker.holding("task-1"); held != "" {
+		t.Fatalf("a token outlived a hangup: %q (broker saw %+v)\n%s", held, broker.seen(), output())
 	}
-	t.Fatalf("the run never revoked its token after a hangup; the broker saw %+v\n%s", broker.seen(), output())
 }
 
 // TestRepositoryRunThatBlocksInTheGuest is the child half of
@@ -510,22 +596,27 @@ func waitForFileContents(t *testing.T, path, substr string, output func() string
 	t.Fatalf("%s never contained %q\n%s", path, substr, output())
 }
 
-func TestPublishReplacesTheTokenTheCloneSpent(t *testing.T) {
-	// A GitHub installation token lives one hour, so a command that ran longer leaves the
-	// clone's token spent. The publish has to mint its own, and the token it replaces has
-	// to be revoked rather than left live.
+func TestPublishMintsItsOwnTokenOnTheHost(t *testing.T) {
+	// Two tokens cross the broker in a run and neither is the other's replacement:
+	// one mints to fetch on the host before the guest starts and is revoked as
+	// soon as the fetch lands, and one mints to push on the host after the guest
+	// finishes and is revoked as soon as the push is done. Neither is ever handed
+	// to the guest, so a run of any length has no credential in the guest to
+	// expire, refresh or take back.
 	env := newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
-	broker.cloneExpired = true
 
 	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "true"}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if !strings.Contains(env.gitArgv(t), "push --quiet origin refs/heads/agent/task-1") {
+	if !strings.Contains(env.gitArgv(t), "push --quiet origin refs/crew/incoming/task-1:refs/heads/agent/task-1") {
 		t.Fatalf("the run did not publish:\n%s", env.gitArgv(t))
 	}
+	if presented := env.gitCloneTokens(t); len(presented) != 1 || presented[0] != testToken {
+		t.Fatalf("the host fetch presented %v, want the first minted token %s", presented, testToken)
+	}
 	if presented := env.gitTokens(t); len(presented) != 1 || presented[0] != testToken+"-2" {
-		t.Fatalf("the push presented %v, want the freshly minted %s", presented, testToken+"-2")
+		t.Fatalf("the host push presented %v, want the second minted token %s", presented, testToken+"-2")
 	}
 
 	var order []string
@@ -536,22 +627,17 @@ func TestPublishReplacesTheTokenTheCloneSpent(t *testing.T) {
 	}
 	want := []string{
 		"POST /token",
+		"DELETE /token/task-1",
 		"POST /token",
 		"DELETE /token/task-1",
 	}
 	if strings.Join(order, ", ") != strings.Join(want, ", ") {
 		t.Fatalf("the run asked the broker for %v, want %v", order, want)
 	}
-	// The replacement presents the token it supersedes, which is what keeps another run
-	// of the same task from taking this one's credential.
-	var bodies []string
 	for _, request := range broker.seen() {
-		if request.Method == http.MethodPost && request.Path == "/token" {
-			bodies = append(bodies, request.Body)
+		if request.Method == http.MethodPost && strings.Contains(request.Body, "supersedes") {
+			t.Fatalf("a mint presented a superseded token this design no longer has: %s", request.Body)
 		}
-	}
-	if len(bodies) != 2 || !strings.Contains(bodies[1], `"supersedes":"`+testToken+`"`) {
-		t.Fatalf("the replacement presented %v, want the clone's token as its supersedes", bodies)
 	}
 }
 
@@ -583,28 +669,12 @@ func TestASecondRunOfATaskIsRefusedInsteadOfTakingTheLiveToken(t *testing.T) {
 	}
 }
 
-func TestPublishRetriesOnceWithAFreshCredential(t *testing.T) {
-	// A push the remote refuses gets exactly one more credential and one more attempt,
-	// and the second attempt presents the newly minted token.
-	env := newRepositoryRunEnv(t, "")
-	broker := newFakeBroker(t, "acme/widget")
-	t.Setenv("FM_FAKE_GIT_FAIL_PUSHES", "1")
-
-	if err := run([]string{"run", "--repository", "acme/widget", "--task", "task-1", "--broker-socket", broker.socketPath(t), "--", "true"}); err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	if pushes := strings.Count(env.gitArgv(t), "push --quiet origin refs/heads/agent/task-1"); pushes != 2 {
-		t.Fatalf("the guest pushed %d times, want the one retry", pushes)
-	}
-	presented := env.gitTokens(t)
-	if len(presented) != 2 || presented[1] != testToken+"-3" {
-		t.Fatalf("the pushes presented %v, want the retry to use %s", presented, testToken+"-3")
-	}
-}
-
-func TestPublishRetriesOnlyOnce(t *testing.T) {
-	// The retry is bounded: a push that is still refused after a fresh credential ends
-	// the run instead of looping.
+func TestAPushTheHostRefusesIsNotRetriedOrForced(t *testing.T) {
+	// The host push is made once, with a token minted seconds before it, and it
+	// never forces: a refusal is the remote saying no - most often a branch that
+	// moved since the host fetched - and a fresh token would not change that
+	// answer. Retrying or forcing would only risk replacing commits upstream.
+	// The token is still revoked, so nothing is left live by the failure.
 	env := newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
 	t.Setenv("FM_FAKE_GIT_FAIL_PUSHES", "9")
@@ -613,19 +683,29 @@ func TestPublishRetriesOnlyOnce(t *testing.T) {
 	if err == nil {
 		t.Fatal("the run reported a publish that never happened")
 	}
-	if !strings.Contains(err.Error(), "could not push") {
-		t.Fatalf("the failure does not name the push: %v", err)
+	if !strings.Contains(err.Error(), "host could not push agent/task-1") {
+		t.Fatalf("the failure does not name the host push: %v", err)
 	}
-	if pushes := strings.Count(env.gitArgv(t), "push --quiet origin refs/heads/agent/task-1"); pushes != 2 {
-		t.Fatalf("the guest pushed %d times, want the one retry and no more", pushes)
+	argv := env.gitArgv(t)
+	if pushes := strings.Count(argv, "push --quiet origin refs/crew/incoming/task-1:refs/heads/agent/task-1"); pushes != 1 {
+		t.Fatalf("the host pushed %d times, want exactly once:\n%s", pushes, argv)
+	}
+	if strings.Contains(argv, "--force") {
+		t.Fatalf("a git push was forced:\n%s", argv)
+	}
+	if presented := env.gitTokens(t); len(presented) != 1 || presented[0] != testToken+"-2" {
+		t.Fatalf("the push presented %v, want the token minted for it", presented)
+	}
+	if held := broker.holding("task-1"); held != "" {
+		t.Fatalf("the failed push left a token live: %q", held)
 	}
 }
 
 func TestPublishSaysWhenTheBrokerCannotIssueACredential(t *testing.T) {
-	// A publish whose credential cannot be minted has to fail as that, not as the guest
-	// push's exit status: the operator can act on the first and not on the second. A
-	// replacement that never happened must also leave the run's own token in the broker's
-	// table, so the run's teardown revokes it instead of stranding a live credential.
+	// A publish whose credential cannot be minted has to fail as that, not as a
+	// push error: the operator can act on the first and not on the second. The
+	// fetch token was already revoked when its fetch landed, so a publish mint
+	// that fails leaves the broker holding nothing for this task.
 	newRepositoryRunEnv(t, "")
 	broker := newFakeBroker(t, "acme/widget")
 	broker.mintStatus = http.StatusBadGateway
@@ -639,14 +719,11 @@ func TestPublishSaysWhenTheBrokerCannotIssueACredential(t *testing.T) {
 	if !strings.Contains(err.Error(), "could not issue a credential") {
 		t.Fatalf("the failure does not name the broker: %v", err)
 	}
-	if strings.Contains(err.Error(), "exit status") {
-		t.Fatalf("the failure reads as a guest push error: %v", err)
-	}
 	if revoked := broker.revokedTokens(); len(revoked) != 1 || revoked[0] != testToken {
-		t.Fatalf("the failed replacement left %v revoked, want the clone's token %s", revoked, testToken)
+		t.Fatalf("the broker revoked %v, want only the fetch token %s", revoked, testToken)
 	}
 	if held := broker.holding("task-1"); held != "" {
-		t.Fatalf("the run's token is still held after teardown: %q", held)
+		t.Fatalf("the run's token is still held after the failure: %q", held)
 	}
 }
 
@@ -923,25 +1000,6 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	// Install the shipped helper and token exactly as the guest does, so the credential
-	// assertion below exercises the real script rather than a copy of it.
-	installGuestCredential(t, "task-1")
-
-	// Git asks the helper for a username and a password; the answer has to be the two
-	// lines GitHub App installation tokens authenticate with.
-	fill := exec.Command(gitBin, "-c", "credential.helper="+filepath.Join(home, ".crew", "task-1", "credential.sh"), "credential", "fill")
-	fill.Stdin = strings.NewReader("protocol=https\nhost=github.com\n\n")
-	fill.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	answer, err := fill.Output()
-	if err != nil {
-		t.Fatalf("git credential fill failed: %v", err)
-	}
-	for _, want := range []string{"username=x-access-token", "password=" + testToken} {
-		if !strings.Contains(string(answer), want) {
-			t.Fatalf("the helper answered %q, which does not contain %q", answer, want)
-		}
-	}
-
 	origin := filepath.Join(t.TempDir(), "origin.git")
 	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
 	seed := t.TempDir()
@@ -978,7 +1036,7 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 	if pending := bashScript(t, pendingScript, work, "task-1"); strings.TrimSpace(pending) != "1" {
 		t.Fatalf("pending count = %q, want 1", pending)
 	}
-	bashScript(t, pushScript, work, "task-1")
+	publishViaBundle(t, gitBin, work, "task-1", origin)
 	if pending := bashScript(t, pendingScript, work, "task-1"); strings.TrimSpace(pending) != "0" {
 		t.Fatalf("pending count after push = %q, want 0", pending)
 	}
@@ -990,7 +1048,7 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 
 	// Publishing the same tip again is a fast-forward that changes nothing, and the count
 	// must not claim there is something to push when there is not.
-	bashScript(t, pushScript, work, "task-1")
+	publishViaBundle(t, gitBin, work, "task-1", origin)
 
 	// Committed work that agent/task-1 does not carry has to be reported, or the run
 	// prints "nothing to push" while the only exit for that work goes unused.
@@ -1071,7 +1129,7 @@ func TestGuestScriptsUseGitTheWayGitWorks(t *testing.T) {
 	if pending := bashScript(t, pendingScript, work, "task-1"); strings.TrimSpace(pending) != "1" {
 		t.Fatalf("pending count after merging fix = %q, want 1", pending)
 	}
-	bashScript(t, pushScript, work, "task-1")
+	publishViaBundle(t, gitBin, work, "task-1", origin)
 	if pushed := strings.TrimSpace(gitIn(t, gitBin, origin, "rev-parse", "refs/heads/agent/task-1")); pushed != strings.TrimSpace(gitIn(t, gitBin, work, "rev-parse", "HEAD")) {
 		t.Fatalf("the merged commit did not reach origin: origin has %s, the clone has %s", pushed, gitIn(t, gitBin, work, "rev-parse", "HEAD"))
 	}
@@ -1095,7 +1153,6 @@ func TestGuestScriptsHandleAMissingTaskBranch(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	installGuestCredential(t, "task-1")
 
 	origin := filepath.Join(t.TempDir(), "origin.git")
 	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
@@ -1139,7 +1196,6 @@ func TestPublishingNeverDiscardsCommitsOnTheTaskBranch(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	installGuestCredential(t, "task-1")
 
 	origin := filepath.Join(t.TempDir(), "origin.git")
 	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
@@ -1166,12 +1222,13 @@ func TestPublishingNeverDiscardsCommitsOnTheTaskBranch(t *testing.T) {
 		return strings.TrimSpace(gitIn(t, gitBin, dir, "rev-parse", "HEAD"))
 	}
 
+	guestBundle(t, gitBin, origin, "task-1")
 	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
 		t.Fatalf("prepareScript failed: %v\n%s", err, out)
 	}
 	work := filepath.Join(home, "work", "task-1")
 	commit(work, "a.txt")
-	bashScript(t, pushScript, work, "task-1")
+	publishViaBundle(t, gitBin, work, "task-1", origin)
 
 	// Somebody else pushes a fixup on top of what the guest published.
 	reviewer := filepath.Join(t.TempDir(), "reviewer")
@@ -1181,6 +1238,7 @@ func TestPublishingNeverDiscardsCommitsOnTheTaskBranch(t *testing.T) {
 	gitIn(t, gitBin, reviewer, "push", "--quiet", "origin", "agent/task-1")
 
 	// A clone that is only behind starts from the new tip and publishes on top of it.
+	guestBundle(t, gitBin, origin, "task-1")
 	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
 		t.Fatalf("prepareScript refused a clone that was only behind: %v\n%s", err, out)
 	}
@@ -1188,7 +1246,7 @@ func TestPublishingNeverDiscardsCommitsOnTheTaskBranch(t *testing.T) {
 		t.Fatalf("the reused clone is at %s, want origin's tip %s", head, fixup)
 	}
 	pushed := commit(work, "c.txt")
-	bashScript(t, pushScript, work, "task-1")
+	publishViaBundle(t, gitBin, work, "task-1", origin)
 	if tip := strings.TrimSpace(gitIn(t, gitBin, origin, "rev-parse", "refs/heads/agent/task-1")); tip != pushed {
 		t.Fatalf("origin's agent/task-1 is %s, want the pushed commit %s", tip, pushed)
 	}
@@ -1200,6 +1258,7 @@ func TestPublishingNeverDiscardsCommitsOnTheTaskBranch(t *testing.T) {
 	later := commit(reviewer, "d.txt")
 	gitIn(t, gitBin, reviewer, "push", "--quiet", "origin", "agent/task-1")
 	commit(work, "e.txt")
+	guestBundle(t, gitBin, origin, "task-1")
 
 	out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1")
 	if err == nil {
@@ -1208,8 +1267,14 @@ func TestPublishingNeverDiscardsCommitsOnTheTaskBranch(t *testing.T) {
 	if !strings.Contains(out, "agent/task-1") || !strings.Contains(out, "discard") {
 		t.Fatalf("the refusal does not name the branch and what it would lose: %s", out)
 	}
-	if out, err := bashScriptErr(t, pushScript, work, "task-1"); err == nil {
-		t.Fatalf("the push replaced a branch that origin moved: %s", out)
+	// The host-side half refuses too: staging the guest's bundle into the bare
+	// repository fails because the bundle's branch does not contain the tip
+	// origin moved to, and origin is untouched.
+	bundle := bashScriptBytes(t, bundleOutScript, work, "task-1")
+	if _, stageErr := stageBundle(origin, "task-1", bundle); stageErr == nil {
+		t.Fatal("staging replaced a branch that origin moved")
+	} else if !strings.Contains(stageErr.Error(), "discard") {
+		t.Fatalf("the staging refusal does not name what publishing would lose: %v", stageErr)
 	}
 	if tip := strings.TrimSpace(gitIn(t, gitBin, origin, "rev-parse", "refs/heads/agent/task-1")); tip != later {
 		t.Fatalf("origin's agent/task-1 moved from %s to %s", later, tip)
@@ -1228,7 +1293,6 @@ func TestPrepareScriptRefusesADetachedHeadWithUnpublishedCommits(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	installGuestCredential(t, "task-1")
 
 	origin := filepath.Join(t.TempDir(), "origin.git")
 	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
@@ -1243,6 +1307,7 @@ func TestPrepareScriptRefusesADetachedHeadWithUnpublishedCommits(t *testing.T) {
 	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
 	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
 
+	guestBundle(t, gitBin, origin, "task-1")
 	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
 		t.Fatalf("prepareScript failed: %v\n%s", err, out)
 	}
@@ -1252,9 +1317,12 @@ func TestPrepareScriptRefusesADetachedHeadWithUnpublishedCommits(t *testing.T) {
 	}
 	gitIn(t, gitBin, work, "add", "a.txt")
 	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "a")
-	bashScript(t, pushScript, work, "task-1")
+	publishViaBundle(t, gitBin, work, "task-1", origin)
 
 	// A detached HEAD at the tip carries nothing the branch does not, so reuse is safe.
+	// The bundle is refreshed first: as on a real run, the host fetches again, so
+	// the bundle now contains the branch the publish put on origin.
+	guestBundle(t, gitBin, origin, "task-1")
 	gitIn(t, gitBin, work, "switch", "--quiet", "--detach")
 	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
 		t.Fatalf("prepareScript refused a detached HEAD at the task tip: %v\n%s", err, out)
@@ -1313,7 +1381,6 @@ func TestUnpublishedRefusalNamesAStash(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	installGuestCredential(t, "task-1")
 
 	origin := filepath.Join(t.TempDir(), "origin.git")
 	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
@@ -1328,6 +1395,7 @@ func TestUnpublishedRefusalNamesAStash(t *testing.T) {
 	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
 	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
 
+	guestBundle(t, gitBin, origin, "task-1")
 	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
 		t.Fatalf("prepareScript failed: %v\n%s", err, out)
 	}
@@ -1337,7 +1405,7 @@ func TestUnpublishedRefusalNamesAStash(t *testing.T) {
 	}
 	gitIn(t, gitBin, work, "add", "a.txt")
 	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "a")
-	bashScript(t, pushScript, work, "task-1")
+	publishViaBundle(t, gitBin, work, "task-1", origin)
 
 	// A stash of an agent's own change, with a clean worktree and nothing unpublished.
 	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("stashed\n"), 0o644); err != nil {
@@ -1429,7 +1497,6 @@ func TestPrepareScriptRefusesADirtyCloneRatherThanOverwritingIt(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	installGuestCredential(t, "task-1")
 
 	origin := filepath.Join(t.TempDir(), "origin.git")
 	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
@@ -1444,6 +1511,7 @@ func TestPrepareScriptRefusesADirtyCloneRatherThanOverwritingIt(t *testing.T) {
 	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
 	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
 
+	guestBundle(t, gitBin, origin, "task-1")
 	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
 		t.Fatalf("prepareScript failed: %v\n%s", err, out)
 	}
@@ -1454,7 +1522,10 @@ func TestPrepareScriptRefusesADirtyCloneRatherThanOverwritingIt(t *testing.T) {
 	gitIn(t, gitBin, work, "add", "a.txt")
 	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "a")
 	tip := strings.TrimSpace(gitIn(t, gitBin, work, "rev-parse", "HEAD"))
-	bashScript(t, pushScript, work, "task-1")
+	publishViaBundle(t, gitBin, work, "task-1", origin)
+	// Refreshed as a real next run would fetch it: the published branch is on
+	// origin now, so the bundle carries it.
+	guestBundle(t, gitBin, origin, "task-1")
 
 	// The clone sits on another branch that holds a different copy of a.txt, so returning
 	// to agent/task-1 is a checkout git would refuse over the uncommitted change.
@@ -1499,6 +1570,7 @@ func TestPrepareScriptRefusesADirtyCloneRatherThanOverwritingIt(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("agent edit\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	guestBundle(t, gitBin, origin, "task-1")
 	out, err = bashScriptErr(t, prepareScript, "acme/widget", "task-1")
 	if err == nil {
 		t.Fatalf("prepareScript fast-forwarded over uncommitted changes: %s", out)
@@ -1524,7 +1596,6 @@ func TestPrepareCloneReportsARefusalAsTheRunsOwnDecision(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	installGuestCredential(t, "task-1")
 	// prepareClone reaches the guest through a login shell, which rebuilds PATH, so the
 	// profile this HOME owns has to keep the real git reachable.
 	profile := "export PATH='" + filepath.Dir(gitBin) + "':\"$PATH\"\n"
@@ -1546,6 +1617,7 @@ func TestPrepareCloneReportsARefusalAsTheRunsOwnDecision(t *testing.T) {
 	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
 	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
 
+	guestBundle(t, gitBin, origin, "task-1")
 	if _, err := prepareClone(lima.Guest{}, "acme/widget", "task-1"); err != nil {
 		t.Fatalf("prepareClone failed: %v", err)
 	}
@@ -1576,7 +1648,6 @@ func TestPrepareCloneKeepsTheBranchOnOrigin(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	installGuestCredential(t, "task-1")
 
 	origin := filepath.Join(t.TempDir(), "origin.git")
 	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
@@ -1605,6 +1676,7 @@ func TestPrepareCloneKeepsTheBranchOnOrigin(t *testing.T) {
 
 	// agent/task-1 is on origin and this clone does not have it. Creating the branch
 	// here would start it at main, and the push would then replace the pushed commit.
+	guestBundle(t, gitBin, origin, "task-1")
 	out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1")
 	if err == nil {
 		t.Fatalf("prepareScript made agent/task-1 while origin already had it: %s", out)
@@ -1618,6 +1690,7 @@ func TestPrepareCloneKeepsTheBranchOnOrigin(t *testing.T) {
 	}
 
 	// A task origin does not have yet clones and creates its branch at origin's tip.
+	guestBundle(t, gitBin, origin, "task-2")
 	out, err = bashScriptErr(t, prepareScript, "acme/widget", "task-2")
 	if err != nil {
 		t.Fatalf("prepareScript refused a task origin does not have: %v\n%s", err, out)
@@ -1697,11 +1770,155 @@ func bashScriptErr(t *testing.T, script string, args ...string) (string, error) 
 	return string(out), err
 }
 
-// installGuestCredential writes the shipped helper and token into $HOME/.crew/<task>,
-// as installCredential does through the guest.
-func installGuestCredential(t *testing.T, task string) {
+// bashScriptBytes is bashScript for a script whose stdout is data rather than
+// text: bundleOutScript writes a bundle there, so stderr stays separate and the
+// bytes come back exactly as git wrote them.
+func bashScriptBytes(t *testing.T, script string, args ...string) []byte {
 	t.Helper()
-	installGuestToken(t, task, testToken)
+	argv := append([]string{"-c", script, "crew-sandbox"}, args...)
+	cmd := exec.Command("bash", argv...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("script failed: %v", err)
+	}
+	return out
+}
+
+// guestBundle makes a bundle of origin's refs and installs it at
+// $HOME/.crew/<task>/incoming.bundle through the shipped installScript, exactly
+// as installBundle does through the guest. Call it again after origin moves: a
+// reused clone reads origin only from the bundle in front of it.
+func guestBundle(t *testing.T, gitBin, origin, task string) {
+	t.Helper()
+	bundlePath := filepath.Join(t.TempDir(), "incoming.bundle")
+	gitIn(t, gitBin, origin, "bundle", "create", bundlePath, "--all")
+	bundle, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := []string{"-c", installScript, "crew-sandbox", task, "incoming.bundle", "0600"}
+	cmd := exec.Command("bash", argv...)
+	cmd.Stdin = strings.NewReader(string(bundle))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("installing the guest bundle: %v\n%s", err, out)
+	}
+}
+
+// publishViaBundle is the host's publish step, at test scale: bundle the task
+// branch out of the guest clone, stage it into the bare origin through
+// stageBundle - the ref check and the discard refusal included - push the
+// staging ref to the task branch, and record the push in the clone the way
+// publishBranch does after a real push.
+func publishViaBundle(t *testing.T, gitBin, work, task, origin string) {
+	t.Helper()
+	bundle := bashScriptBytes(t, bundleOutScript, work, task)
+	sha, err := stageBundle(origin, task, bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, origin, "push", "--quiet", origin, "refs/crew/incoming/"+task+":refs/heads/agent/"+task)
+	gitIn(t, gitBin, work, "config", "--local", "crew.pushed", "agent/"+task)
+	gitIn(t, gitBin, work, "update-ref", "refs/remotes/origin/agent/"+task, sha)
+}
+
+// TestStageBundleRefusesRefsOutsideTheTaskBranch is the host's half of the
+// boundary: whatever bundle the guest returns, the host pushes only
+// refs/heads/agent/<task> from it. A bundle naming another ref, or the task
+// branch beside another, is refused whole - and nothing is staged - because
+// filtering a bundle down to the one ref would let a guest decide what else
+// travelled with it.
+func TestStageBundleRefusesRefsOutsideTheTaskBranch(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so staging has nothing to run against")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	gitIn(t, gitBin, "", "config", "--global", "user.name", "tester")
+	gitIn(t, gitBin, "", "config", "--global", "user.email", "tester@example.com")
+	gitIn(t, gitBin, "", "config", "--global", "init.defaultBranch", "main")
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
+	seed := t.TempDir()
+	gitIn(t, gitBin, seed, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "README.md")
+	gitIn(t, gitBin, seed, "commit", "--quiet", "-m", "seed")
+	gitIn(t, gitBin, seed, "remote", "add", "origin", origin)
+	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
+	gitIn(t, gitBin, seed, "switch", "--quiet", "--create", "agent/task-1")
+	if err := os.WriteFile(filepath.Join(seed, "work.txt"), []byte("work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "work.txt")
+	gitIn(t, gitBin, seed, "commit", "--quiet", "-m", "work")
+
+	bundleOf := func(refs ...string) []byte {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "out.bundle")
+		args := append([]string{"bundle", "create", path}, refs...)
+		gitIn(t, gitBin, seed, args...)
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	bare := filepath.Join(t.TempDir(), "scratch.git")
+	gitIn(t, gitBin, "", "clone", "--quiet", "--bare", origin, bare)
+
+	for _, tc := range []struct {
+		name  string
+		refs  []string
+		check string
+	}{
+		{"the default branch alone", []string{"refs/heads/main"}, "refs/heads/main"},
+		{"the task branch beside the default branch", []string{"refs/heads/agent/task-1", "refs/heads/main"}, "refs/heads/main"},
+		{"another task's branch", []string{"refs/heads/agent/task-1"}, ""},
+	} {
+		bundle := bundleOf(tc.refs...)
+		if tc.name == "another task's branch" {
+			// The one ref is a task branch, but not this task's: staging for
+			// task-1 must refuse a bundle naming only agent/task-2.
+			gitIn(t, gitBin, seed, "switch", "--quiet", "--create", "agent/task-2")
+			bundle = bundleOf("refs/heads/agent/task-2")
+			gitIn(t, gitBin, seed, "switch", "--quiet", "agent/task-1")
+		}
+		_, err := stageBundle(bare, "task-1", bundle)
+		if err == nil {
+			t.Fatalf("%s: a bundle naming %v was staged for agent/task-1", tc.name, tc.refs)
+		}
+		if !strings.Contains(err.Error(), "pushes only refs/heads/agent/task-1") {
+			t.Fatalf("%s: the refusal does not name the one branch that may leave: %v", tc.name, err)
+		}
+		if tc.check != "" && !strings.Contains(err.Error(), tc.check) {
+			t.Fatalf("%s: the refusal does not name the offending ref %s: %v", tc.name, tc.check, err)
+		}
+		if _, err := exec.Command(gitBin, "-C", bare, "rev-parse", "--verify", "--quiet", "refs/heads/agent/task-1").CombinedOutput(); err == nil {
+			t.Fatalf("%s: the refused bundle left agent/task-1 in the host's bare repository", tc.name)
+		}
+	}
+	if _, err := stageBundle(bare, "task-1", nil); err == nil {
+		t.Fatal("an empty bundle was staged")
+	}
+
+	// The bundle this tool asks the guest for stages cleanly, at the pushed sha.
+	sha, err := stageBundle(bare, "task-1", bundleOf("refs/heads/agent/task-1"))
+	if err != nil {
+		t.Fatalf("the task bundle was refused: %v", err)
+	}
+	want := strings.TrimSpace(gitIn(t, gitBin, seed, "rev-parse", "refs/heads/agent/task-1"))
+	if sha != want {
+		t.Fatalf("staged sha = %s, want the task branch tip %s", sha, want)
+	}
+	staged := strings.TrimSpace(gitIn(t, gitBin, bare, "rev-parse", "refs/crew/incoming/task-1"))
+	if staged != want {
+		t.Fatalf("the staging ref is %s, want %s", staged, want)
+	}
 }
 
 // TestPrepareScriptRefusesToRecreateABranchOriginDeleted covers a task whose branch was
@@ -1716,7 +1933,6 @@ func TestPrepareScriptRefusesToRecreateABranchOriginDeleted(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	installGuestCredential(t, "task-1")
 
 	origin := filepath.Join(t.TempDir(), "origin.git")
 	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
@@ -1731,6 +1947,7 @@ func TestPrepareScriptRefusesToRecreateABranchOriginDeleted(t *testing.T) {
 	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
 	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
 
+	guestBundle(t, gitBin, origin, "task-1")
 	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
 		t.Fatalf("prepareScript failed: %v\n%s", err, out)
 	}
@@ -1740,13 +1957,14 @@ func TestPrepareScriptRefusesToRecreateABranchOriginDeleted(t *testing.T) {
 	}
 	gitIn(t, gitBin, work, "add", "a.txt")
 	gitIn(t, gitBin, work, "-c", "user.name=agent", "-c", "user.email=agent@example.com", "commit", "--quiet", "-m", "a")
-	bashScript(t, pushScript, work, "task-1")
+	publishViaBundle(t, gitBin, work, "task-1", origin)
 
 	// The operator merges the pull request, and GitHub deletes the head branch.
 	gitIn(t, gitBin, origin, "update-ref", "-d", "refs/heads/agent/task-1")
 
 	refusal := func() string {
 		t.Helper()
+		guestBundle(t, gitBin, origin, "task-1")
 		out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1")
 		if err == nil {
 			t.Fatalf("prepareScript recreated a branch origin deleted: %s", out)
@@ -1775,6 +1993,7 @@ func TestPrepareScriptRefusesToRecreateABranchOriginDeleted(t *testing.T) {
 	refusal()
 
 	// A clone whose branch was never published is still reusable.
+	guestBundle(t, gitBin, origin, "task-2")
 	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-2"); err != nil {
 		t.Fatalf("prepareScript failed: %v\n%s", err, out)
 	}
@@ -1787,60 +2006,179 @@ func TestPrepareScriptRefusesToRecreateABranchOriginDeleted(t *testing.T) {
 	}
 }
 
-// installGuestToken is installGuestCredential with a token the caller chooses.
-func installGuestToken(t *testing.T, task, token string) {
-	t.Helper()
-	for _, file := range []struct{ name, content, mode string }{
-		{"credential.sh", credentialHelper, "0700"},
-		{"token", token, "0600"},
-	} {
-		argv := []string{"-c", installScript, "crew-sandbox", task, file.name, file.mode}
-		cmd := exec.Command("bash", argv...)
-		cmd.Stdin = strings.NewReader(file.content)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("installing %s: %v\n%s", file.name, err, out)
-		}
-	}
-}
-
-// TestCredentialIsPerTask covers two runs sharing one guest: each task's helper has to
-// answer with that task's token, and forgetting one run must not take the other's away.
-func TestCredentialIsPerTask(t *testing.T) {
+// TestHostCredentialAnswersGit covers the one credential helper this tool still
+// ships: it lives in the host's scratch directory, beside the token it reads,
+// and answers git's credential protocol with them. What it must never do is
+// exist in the guest - TestRepositoryModeNeverHandsATokenToTheGuest asserts no
+// copy is sent there.
+func TestHostCredentialAnswersGit(t *testing.T) {
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		t.Skip("git is not on PATH, so the credential helper has nothing to talk to")
 	}
+	scratch := &scratchRepo{dir: t.TempDir()}
+	if err := writeHostCredential(scratch, testToken); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(gitBin, "-c", "credential.helper=", "-c", "credential.helper="+hostHelperPath(scratch), "credential", "fill")
+	cmd.Stdin = strings.NewReader("protocol=https\nhost=github.com\n\n")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	answer, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git credential fill failed: %v", err)
+	}
+	for _, want := range []string{"username=x-access-token", "password=" + testToken} {
+		if !strings.Contains(string(answer), want) {
+			t.Fatalf("the helper answered %q, which does not contain %q", answer, want)
+		}
+	}
+}
+
+// TestBundleDirectoryIsPerTask covers two runs sharing one guest: each task's
+// bundle sits in its own directory, and forgetting one run's directory - the
+// teardown every run performs - must not take the other's bundle away.
+func TestBundleDirectoryIsPerTask(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	const second = "ghs_second_task_token"
-	installGuestCredential(t, "task-a")
-	installGuestToken(t, "task-b", second)
-
-	answer := func(task string) string {
-		cmd := exec.Command(gitBin, "-c", "credential.helper="+filepath.Join(home, ".crew", task, "credential.sh"), "credential", "fill")
-		cmd.Stdin = strings.NewReader("protocol=https\nhost=github.com\n\n")
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-		out, err := cmd.Output()
-		if err != nil {
-			t.Fatalf("git credential fill for %s failed: %v", task, err)
+	install := func(task, content string) {
+		t.Helper()
+		argv := []string{"-c", installScript, "crew-sandbox", task, "incoming.bundle", "0600"}
+		cmd := exec.Command("bash", argv...)
+		cmd.Stdin = strings.NewReader(content)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("installing %s's bundle: %v\n%s", task, err, out)
 		}
-		return string(out)
 	}
-	if got := answer("task-a"); !strings.Contains(got, "password="+testToken) {
-		t.Fatalf("task-a's helper answered %q", got)
-	}
-	if got := answer("task-b"); !strings.Contains(got, "password="+second) {
-		t.Fatalf("task-b's helper answered %q", got)
-	}
+	install("task-a", "bundle-a")
+	install("task-b", "bundle-b")
 
 	if out, err := bashScriptErr(t, forgetScript, "task-a"); err != nil {
 		t.Fatalf("forgetScript failed: %v\n%s", err, out)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".crew", "task-a")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("task-a's credential directory outlived its run: %v", err)
+		t.Fatalf("task-a's bundle directory outlived its run: %v", err)
 	}
-	if got := answer("task-b"); !strings.Contains(got, "password="+second) {
-		t.Fatalf("forgetting task-a took task-b's token: %q", got)
+	got, err := os.ReadFile(filepath.Join(home, ".crew", "task-b", "incoming.bundle"))
+	if err != nil || string(got) != "bundle-b" {
+		t.Fatalf("forgetting task-a took task-b's bundle: %q, %v", got, err)
+	}
+}
+
+// TestPrepareScriptInitializesAnEmptyRepository covers the bundle-less run: the
+// host fetched an empty repository, so there was no bundle to make or send, and
+// the work area starts as an initialised repository on the task branch instead
+// of a clone. The first commit the agent makes is then the branch's first.
+func TestPrepareScriptInitializesAnEmptyRepository(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the prepare script has nothing to run against")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	gitIn(t, gitBin, "", "config", "--global", "user.name", "tester")
+	gitIn(t, gitBin, "", "config", "--global", "user.email", "tester@example.com")
+	gitIn(t, gitBin, "", "config", "--global", "init.defaultBranch", "main")
+	// No bundle at $HOME/.crew/task-1/incoming.bundle: that absence is the case.
+	out, err := bashScriptErr(t, prepareScript, "acme/empty", "task-1")
+	if err != nil {
+		t.Fatalf("prepareScript refused an empty repository: %v\n%s", err, out)
+	}
+	work := filepath.Join(home, "work", "task-1")
+	if !strings.Contains(out, "crew-work-path="+work) {
+		t.Fatalf("prepareScript reported %q, want the work path %s", out, work)
+	}
+	// symbolic-ref, not rev-parse: the branch is unborn, so HEAD names no commit
+	// yet, but the ref it points at is the assertion.
+	if branch := strings.TrimSpace(gitIn(t, gitBin, work, "symbolic-ref", "--short", "HEAD")); branch != "agent/task-1" {
+		t.Fatalf("an empty repository cloned onto %s, want agent/task-1", branch)
+	}
+	if err := os.WriteFile(filepath.Join(work, "first.txt"), []byte("first\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, work, "add", "first.txt")
+	gitIn(t, gitBin, work, "commit", "--quiet", "-m", "first")
+	if pending := bashScript(t, pendingScript, work, "task-1"); strings.TrimSpace(pending) != "1" {
+		t.Fatalf("pending count = %q, want the first commit waiting to leave", pending)
+	}
+	bundle := bashScriptBytes(t, bundleOutScript, work, "task-1")
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", bare)
+	sha, err := stageBundle(bare, "task-1", bundle)
+	if err != nil {
+		t.Fatalf("the first commit's bundle was refused: %v", err)
+	}
+	gitIn(t, gitBin, bare, "push", "--quiet", bare, "refs/crew/incoming/task-1:refs/heads/agent/task-1")
+	if got := strings.TrimSpace(gitIn(t, gitBin, bare, "rev-parse", "refs/heads/agent/task-1")); got != sha {
+		t.Fatalf("origin has agent/task-1 at %s, want the staged %s", got, sha)
+	}
+}
+
+// TestPrepareScriptAcceptsALegacyCloneFromTheTokenPath covers the upgrade of a
+// guest a pre-bundle version left behind: its clone has no crew.repository
+// config, only the https remote URL it cloned with a token in the guest. That
+// exact URL for this repository is accepted as the clone's record and migrated
+// by writing crew.repository, so a kept guest upgrades on its first bundle run
+// instead of refusing its own clone as foreign. A legacy clone of another
+// repository is still refused, naming the URL it carries.
+func TestPrepareScriptAcceptsALegacyCloneFromTheTokenPath(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH, so the prepare script has nothing to run against")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	gitIn(t, gitBin, "", "config", "--global", "user.name", "tester")
+	gitIn(t, gitBin, "", "config", "--global", "user.email", "tester@example.com")
+	gitIn(t, gitBin, "", "config", "--global", "init.defaultBranch", "main")
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(t, gitBin, "", "init", "--quiet", "--bare", "-b", "main", origin)
+	seed := t.TempDir()
+	gitIn(t, gitBin, seed, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, gitBin, seed, "add", "README.md")
+	gitIn(t, gitBin, seed, "commit", "--quiet", "-m", "seed")
+	gitIn(t, gitBin, seed, "remote", "add", "origin", origin)
+	gitIn(t, gitBin, seed, "push", "--quiet", "origin", "main")
+	gitIn(t, gitBin, "", "config", "--global", "url."+origin+".insteadOf", "https://github.com/acme/widget.git")
+	gitIn(t, gitBin, "", "config", "--global", "--add", "url."+origin+".insteadOf", "https://github.com/acme/other.git")
+
+	// The legacy shapes: cloned over https (the stored URL is the https one,
+	// insteadOf only rewrites the transport) and no crew.repository anywhere.
+	work := filepath.Join(home, "work", "task-1")
+	gitIn(t, gitBin, "", "clone", "--quiet", "https://github.com/acme/widget.git", work)
+	if got := strings.TrimSpace(gitIn(t, gitBin, work, "config", "--get", "remote.origin.url")); got != "https://github.com/acme/widget.git" {
+		t.Fatalf("the legacy clone's origin is %q, want the https URL the old tool cloned", got)
+	}
+	// git config exits 1 for a missing key, which gitIn would treat as a
+	// failure, so this probe runs the command itself: a legacy clone answers
+	// with failure and no value.
+	probe := exec.Command(gitBin, "-C", work, "config", "--local", "--get", "crew.repository")
+	if out, err := probe.CombinedOutput(); err == nil {
+		t.Fatalf("the legacy clone already has crew.repository %q", strings.TrimSpace(string(out)))
+	}
+
+	guestBundle(t, gitBin, origin, "task-1")
+	if out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-1"); err != nil {
+		t.Fatalf("prepareScript refused a legacy clone of this repository: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(gitIn(t, gitBin, work, "config", "--local", "--get", "crew.repository")); got != "acme/widget" {
+		t.Fatalf("the legacy clone was not migrated: crew.repository = %q, want acme/widget", got)
+	}
+
+	// A legacy clone of another repository under a different task id is refused
+	// by its URL, the only record it carries.
+	other := filepath.Join(home, "work", "task-2")
+	gitIn(t, gitBin, "", "clone", "--quiet", "https://github.com/acme/other.git", other)
+	guestBundle(t, gitBin, origin, "task-2")
+	out, err := bashScriptErr(t, prepareScript, "acme/widget", "task-2")
+	if err == nil {
+		t.Fatalf("prepareScript reused a legacy clone of acme/other for acme/widget: %s", out)
+	}
+	if !strings.Contains(out, "https://github.com/acme/other.git") || !strings.Contains(out, "acme/widget") {
+		t.Fatalf("the refusal does not name the legacy URL and the requested repository: %s", out)
 	}
 }
 

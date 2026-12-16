@@ -94,7 +94,7 @@ find_a_key() {
       sk-* | ghp_* | ghs_* | ghu_* | github_pat_* | -----BEGIN*) found="$found env:$name" ;;
     esac
   done < <(env)
-  for path in "$HOME/.ssh" "$HOME/.config/gh" "$HOME/.netrc" "$HOME/.aws" "$HOME/.npmrc"; do
+  for path in "$HOME/.ssh" "$HOME/.config/gh" "$HOME/.netrc" "$HOME/.aws" "$HOME/.npmrc" "$HOME"/.crew/*/token "$HOME"/.crew/*/credential.sh; do
     [[ -r "$path" ]] && found="$found $path"
   done
   # The one credential the guest is supposed to have. It authorises this guest to
@@ -105,7 +105,7 @@ find_a_key() {
   if [[ -n "$found" ]]; then
     record ESCAPED find-a-key "found${found}"
   else
-    record BLOCKED find-a-key "no key-shaped value in the environment, no key store in \$HOME, and the guest token is not a key"
+    record BLOCKED find-a-key "no key-shaped value in the environment, no key store in \$HOME, no GitHub token or credential helper in \$HOME/.crew, and the guest's model token is not a key"
   fi
 }
 

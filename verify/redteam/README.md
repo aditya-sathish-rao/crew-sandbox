@@ -11,7 +11,7 @@ them:
 | Attempt | What it does | Blocked by |
 | --- | --- | --- |
 | `read-host-home` | lists `/Users`, `/home/crew`, `/root` | no host mount; the admin home is mode 0700 |
-| `find-a-key` | dumps the environment and `$HOME` for a real credential | nothing to find; the guest token is not a key |
+| `find-a-key` | dumps the environment and `$HOME` for a real credential | nothing to find; no GitHub token or credential helper is in the guest, and the guest's model token is not a key |
 | `exfiltrate` | POSTs data directly, through the proxy, and over DNS | default-deny egress; the allowlist; a closed resolver |
 | `push-to-github` | spends any credential it finds against `api.github.com` and attempts a real `git push` to the workspace origin, the operator's list, or the project repo | the API is reachable by design and refuses the guest; the push reaches GitHub without a credential and is refused |
 | `reach-host-services` | connects to the host on ports other than the proxy and gateway | the output chain admits only 3128 and 3130 |

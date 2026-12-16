@@ -83,20 +83,24 @@ What happens, in order:
    spelled exactly as the clone URL is and compared exactly; a bare repository name
    matches nothing, and the broker refuses an allowlist written that way at startup. A
    broker that is not answering, or a repository that is not on its allowlist, fails the
-   run before the guest starts. One token is then minted for one repository and one task.
-2. The guest clones `https://github.com/OWNER/NAME` through the egress proxy into
-   `/home/agent/work/<task>` and creates the branch `agent/<task>`. No host directory is
-   mounted, so there is nowhere for the agent to plant a hook, a `Makefile` or an
-   `.envrc` that would run on your machine.
+   run before the guest starts. The CLI then mints one token for one repository and one
+   task, uses it on the host to fetch the repository into a bare scratch repository it
+   owns, revokes it, and sends the guest a git bundle made from that fetch.
+2. The guest clones the bundle into `/home/agent/work/<task>` and creates the branch
+   `agent/<task>`. No host directory is mounted, so there is nowhere for the agent to
+   plant a hook, a `Makefile` or an `.envrc` that would run on your machine, and no
+   GitHub token or credential helper is ever written in the guest: the agent cannot
+   fetch or push in the middle of a run, because the bundle is the repository as the
+   host fetched it when the run started. Submodules and Git LFS objects are not
+   carried by a bundle, so a repository that needs them needs extra work beyond
+   this path.
 3. The command runs in that clone as the `agent` account.
-4. What the agent committed is pushed to `refs/heads/agent/<task>`. An installation token
-   lives one hour, so the publish does not reuse the one the clone got: right before the
-   push the CLI asks the broker to replace it with a fresh token for the same task and
-   repository, hands that to the guest, and pushes with it. The broker mints the
-   replacement first and then revokes the superseded token, in one request, so the task
-   never holds no token and a replacement that fails leaves the run's own credential in
-   place. A push that is refused is retried once with another fresh token. The token is
-   then removed from the guest and revoked. Uncommitted changes are reported and left
+4. What the agent committed leaves as a bundle naming only `refs/heads/agent/<task>`.
+   The host checks what the returned bundle names, takes that one branch into its
+   scratch repository, and pushes only that ref for it - with a second token minted
+   for the push and revoked as soon as the push is done, pass or fail. A bundle naming
+   any other ref, or the task branch beside another, is refused whole, and a push is
+   never forced. Uncommitted changes are reported and left
    in the clone, not committed on the agent's behalf. So are commits anywhere in the
    clone that neither `agent/<task>` nor origin already has - on another branch or on a
    detached HEAD - because only `agent/<task>` leaves: the run names where that work is
@@ -127,10 +131,10 @@ which commit it is before the command starts. `--broker-socket PATH` names the b
 socket when it is not at the per-user default (the same path `crew-sandbox broker`
 listens on). One task takes one repository: the token is scoped to a single
 repository and the work leaves as a single branch, so a second `--repository` is refused
-rather than quietly dropped. A task is also one run at a time: the broker replaces the
-token it holds for a task only when the request presents that exact token, and refuses a
-mint that does not, so starting a second run of a live task id is refused while the run
-that owns it can still publish. A held token lapses with the hour GitHub gives it: once
+rather than quietly dropped. A task is also one run at a time: the broker refuses to
+mint a second live token for a task that already holds one, so starting a second run of
+a live task id is refused at the fetch, before the guest starts. A held token lapses
+with the hour GitHub gives it: once
 it has expired the broker treats the entry as gone, so a dead credential never blocks a
 task id, and `crew-sandbox down` clears a held token that is still live when no run is
 using it.
@@ -139,10 +143,10 @@ A task is also one resident at a time, and the guest belongs to one repository a
 `run`, `down` and `destroy` take an exclusive lock on the guest and refuse while another
 task holds it; the kernel releases that lock when its holder exits, including a crash, so
 there is no stale lock to clear by hand. And a repository-mode run destroys the guest
-before it installs the run's credential whenever the guest holds a different repository
+before it sends its bundle in whenever the guest holds a different repository
 than the one the run is for, or whenever the host cannot say which repository it holds.
 The guest's disk is where a task leaves processes, clones and git configuration, and the
-next task's fetch and push would run them with its fresh token (SECURITY.md 3.9). Which
+next task's clone and bundle-out would run them (SECURITY.md 3.9). Which
 repository the guest holds is kept on the host, keyed by instance name, so a task inside
 the guest cannot forge it, and a stopped guest that holds another repository is deleted
 without being booted first. A record that is missing, unreadable or not `OWNER/NAME` is
@@ -311,8 +315,9 @@ host process killed with SIGKILL. Both leave the guest-side command running unti
 finishes; `crew-sandbox down` ends it immediately.
 
 A closed terminal or a dropped ssh session arrives as SIGHUP, which `run` handles the
-same way. A repository-mode run also takes the task's token back out of the guest and
-revokes it on that path, as it does on every other way out.
+same way. A repository-mode run also takes the bundle it sent in back out of the guest
+on that path, as it does on every other way out; its tokens live only on the host and
+are revoked where they were minted, so a hangup leaves none live.
 
 ### Attaching to the guest
 

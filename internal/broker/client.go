@@ -58,17 +58,8 @@ func Mint(ctx context.Context, socketPath, task, repo string) (Minted, error) {
 	return mintFor(ctx, socketPath, map[string]string{"task": task, "repo": repo})
 }
 
-// Replace asks the broker for a fresh token for task in place of the one it is holding.
-// The broker agrees only when supersedes is that exact token, so the run that minted it
-// can refresh the credential for its own push and a second run of the same task cannot
-// take it. The broker mints the replacement, sets it, then revokes the superseded token
-// in the same request.
-func Replace(ctx context.Context, socketPath, task, repo, supersedes string) (Minted, error) {
-	return mintFor(ctx, socketPath, map[string]string{"task": task, "repo": repo, "supersedes": supersedes})
-}
-
-// mintFor is the shared POST /token request behind Mint and Replace. The name avoids
-// the test package's mint helper, which starts a broker rather than calling one.
+// mintFor is the POST /token request behind Mint. The name avoids the test
+// package's mint helper, which starts a broker rather than calling one.
 func mintFor(ctx context.Context, socketPath string, body map[string]string) (Minted, error) {
 	var minted Minted
 	if err := call(ctx, http.MethodPost, socketPath, "/token", body, &minted); err != nil {
