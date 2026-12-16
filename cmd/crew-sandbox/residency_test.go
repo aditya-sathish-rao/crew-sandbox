@@ -1,7 +1,7 @@
 package main
 
 // The residency lock and the guest it protects: one task at a time in the guest, and a
-// guest that never holds one repository while a run hands it a credential minted for
+// guest that never holds one repository while a run sends it a bundle made for
 // another.
 //
 // These tests run the lock in two real processes where it matters. flock(2) is
@@ -237,14 +237,14 @@ func TestEveryWayOutOfARunReleasesTheGuest(t *testing.T) {
 }
 
 // TestTheGuestIsDestroyedWhenTheRepositoryChanges is the stopgap: the guest a run is
-// about to hand a fresh credential to holds the repository that run is for, and nothing
+// about to send its bundle to holds the repository that run is for, and nothing
 // else. A repeat run of the same repository keeps the guest, which is what makes it cheap.
 func TestTheGuestIsDestroyedWhenTheRepositoryChanges(t *testing.T) {
 	env := newGateEnv(t, "acme/widget", "acme/other")
 	const guest = "delete --force crew-sandbox"
 
 	// The first run creates the guest. There is nothing to destroy, and nothing on disk
-	// to meet the credential but the fresh image.
+	// to meet the bundle but the fresh image.
 	if err := env.runTask(t, "acme/widget", "task-1", `printf widget >"$HOME/first-run"`); err != nil {
 		t.Fatalf("the first run: %v", err)
 	}
@@ -263,7 +263,7 @@ func TestTheGuestIsDestroyedWhenTheRepositoryChanges(t *testing.T) {
 		t.Fatal("the repeat run of the same repository lost the guest's disk")
 	}
 
-	// A different repository destroys the guest before the run's credential is installed.
+	// A different repository destroys the guest before the run's bundle is sent.
 	if err := env.runTask(t, "acme/other", "task-3", "true"); err != nil {
 		t.Fatalf("the run for another repository: %v", err)
 	}
@@ -326,7 +326,7 @@ func TestAnUnrecordedGuestIsDestroyed(t *testing.T) {
 					destroys, env.vm.invocations(t))
 			}
 			if _, err := os.Stat(filepath.Join(env.vm.Home(), "planted-before-run")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("the unrecorded guest's disk met the run's credential: %v", err)
+				t.Fatalf("the unrecorded guest's disk met the run's bundle: %v", err)
 			}
 		})
 	}
@@ -359,7 +359,7 @@ func TestAMountedUnrecordedGuestIsDestroyedAndReplaced(t *testing.T) {
 			destroys, env.vm.invocations(t))
 	}
 	if _, err := os.Stat(filepath.Join(env.vm.Home(), "planted-before-run")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the mounted guest's disk met the run's credential: %v", err)
+		t.Fatalf("the mounted guest's disk met the run's bundle: %v", err)
 	}
 	if err := unmounted.Start(); err != nil {
 		t.Fatalf("the guest that replaced the mounted one still carries its mount: %v", err)
@@ -377,7 +377,15 @@ func TestADiscardedStoppedGuestIsNotBooted(t *testing.T) {
 	if err := env.runTask(t, "acme/widget", "task-1", "true"); err != nil {
 		t.Fatalf("the first run: %v", err)
 	}
-	if err := run([]string{"down", "--broker-socket", filepath.Join(t.TempDir(), "absent.sock")}); err != nil {
+	// The absent socket lives under /tmp directly, like the fake broker's: a
+	// socket path longer than sun_path fails to dial at all, which would test
+	// the path length rather than the missing broker.
+	sockDir, err := os.MkdirTemp("/tmp", "crewb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	if err := run([]string{"down", "--broker-socket", filepath.Join(sockDir, "absent.sock")}); err != nil {
 		t.Fatalf("down: %v", err)
 	}
 	before := env.vm.count(t, started)

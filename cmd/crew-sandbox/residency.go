@@ -2,25 +2,26 @@ package main
 
 // One task at a time in the guest, and a guest that belongs to one repository.
 //
-// The guest is a single persistent VM with a single home directory, and repository
-// mode hands a fresh GitHub token to it on every run. Two exposures follow from that,
-// and neither is closed by serializing runs alone.
+// The guest is a single persistent VM with a single home directory. Repository
+// mode sends it no credential - the bundle path in repository.go keeps every
+// token on the host - but its disk still outlives a run, and two exposures
+// follow from the disk, neither closed by serializing runs alone.
 //
 // A background process one task leaves behind outlives its command: the process group
-// is ended only when a run is cancelled, so a normal exit leaves it running. It can
-// then wait for the next task's token file to appear and read it. And state one task
-// writes inside the guest - a git hook or a credential helper in a leftover clone, the
-// home directory's git config or login profile - is executed by the next task's own
-// fetch and push, with that task's fresh token already on disk.
+// is ended only when a run is cancelled, so a normal exit leaves it running. And
+// state one task writes inside the guest - a git hook in a leftover clone, the
+// home directory's git config or login profile - is executed by the next task's
+// own clone-from-bundle and bundle-out.
 //
 // This file adds the two stopgaps that need no new machinery. A lock, so two tasks
 // cannot be resident at once, and a guest that is destroyed and re-created whenever
-// the repository changes, so no leftover state meets a fresh credential. What a
-// repository change cannot cover is a second task in the *same* repository: that guest
-// survives by design, because surviving is what makes a repeat run cheap, so state left
-// there can still meet the next task's token. Per-task users and the bundle-based
-// transfer are the changes that close it; they are separate work, and SECURITY.md says
-// what this does not cover.
+// the repository changes, so no leftover state from another repository's task
+// meets this task. What a repository change cannot cover is a second task in the
+// *same* repository: that guest survives by design, because surviving is what
+// makes a repeat run cheap, so state left there can still meet the next task's
+// git - though with no credential in the guest, what it can reach is the work,
+// not a token. Per-task users are the separate work that closes it, and
+// SECURITY.md says what this does not cover.
 
 import (
 	"encoding/hex"
@@ -93,7 +94,7 @@ func acquireResidency(name string) (*residencyLock, error) {
 		_ = file.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			return nil, fmt.Errorf(
-				"%s is resident in another task (%s); a guest holds one task at a time, because it is one home directory and one credential. Wait for that run to exit - the kernel releases the lock when its process exits, including a crash - then run this task again",
+				"%s is resident in another task (%s); a guest holds one task at a time, because it is one home directory. Wait for that run to exit - the kernel releases the lock when its process exits, including a crash - then run this task again",
 				name, holder,
 			)
 		}

@@ -194,24 +194,34 @@ It authenticates the guest to the host gateway and is not a credential to anythi
 else. Destroying and recreating the VM writes a new one; `up` on an existing VM does
 not rotate it.
 
-Repository mode's GitHub tokens get the same treatment with one more step: `run
---repository` mints one host-side over the broker's Unix socket (3.8), hands it into the
-guest for the length of that run only - a `0600` file that the guest's git credential
-helper reads, never an argv - and takes it back out before revoking it. The guest never
-reaches the broker, whose only transport is the host's Unix socket and which has no TCP
-listener at all. Installation tokens live one hour, so the token minted for the clone is
-not what publishes: immediately before the push the CLI asks the broker to replace it
-with a fresh one for the same task and repository, and a push that is still refused is
-retried once with another fresh token. The broker mints the replacement first and then
-revokes the superseded token, in one request, and only for a request that presents the
-token it holds: the publish refreshes its own credential, while a second run of the same
-task is refused instead of taking a live run's token. `--task` names a work area, not a
-lock a second run can quietly take over. A revoke that GitHub does not confirm leaves the
-superseded token in the broker's table, so `crew-sandbox down` sweeps it too instead of
-leaving it live until it expires. A held entry is not kept past its credential: once a
-task's token has reached the `expires_at` GitHub returned, the broker treats the entry as
-absent, so an expired credential cannot keep a task id blocked, and `crew-sandbox down`
-is how an operator clears a held token that has not expired. Each token lives one hour.
+Repository mode's GitHub tokens never enter the guest at all. `run --repository`
+mints a token host-side over the broker's Unix socket (3.8), uses it only to fetch
+the repository into a bare scratch repository on the host, and revokes it; the guest
+is sent a git bundle made from that fetch and clones it locally. When the command
+finishes, the guest returns a bundle naming only `refs/heads/agent/<task>`; the host
+checks what the bundle names, takes that one branch into its scratch repository,
+and pushes only that ref, with a second token minted for the push and revoked as
+soon as the push is done. No token and no credential helper is ever written inside
+the guest - an earlier design put the token there behind a helper on a socket, and
+that still handed the token to anyone in the guest who asked the helper. The guest
+never reaches the broker, whose only transport is the host's Unix socket and which
+has no TCP listener at all. The broker still refuses a second live token for a task:
+a second run of the same `--task` is refused instead of taking a live run's token,
+and `--task` names a work area, not a lock a second run can quietly take over. A
+revoke that GitHub does not confirm leaves the token in the broker's table, so
+`crew-sandbox down` sweeps it too instead of leaving it live until it expires. A held
+entry is not kept past its credential: once a task's token has reached the
+`expires_at` GitHub returned, the broker treats the entry as absent, so an expired
+credential cannot keep a task id blocked, and `crew-sandbox down` is how an operator
+clears a held token that has not expired. Each token lives one hour, and because both
+of a run's tokens are minted and revoked on the host around work measured in
+seconds, a run of any length has no guest credential to expire.
+
+Two costs of the bundle path are accepted. The guest cannot fetch or push in the
+middle of a run: the bundle is the repository as the host fetched it at the start
+of the run, so upstream movement during a long run is seen at the push, which
+refuses rather than forcing. And a git bundle does not carry submodules or Git LFS
+objects, so a repository that needs either needs extra work beyond this path.
 
 ### 3.6 Privilege is reduced by construction
 
@@ -307,21 +317,28 @@ directory's search bit is gone.
 
 ### 3.9 One task at a time, and a guest that belongs to one repository
 
-Two tasks share one guest, one home directory and one disk, and repository mode hands a
-fresh GitHub token to that guest on every run. Serializing runs is therefore not enough on
-its own, because the guest survives a run:
+Two tasks share one guest, one home directory and one disk. Repository mode sends
+the guest no credential any more - every token stays on the host (3.5) - but
+serializing runs is still not enough on its own, because the guest survives a run:
 
 - **A background process outlives a normal exit.** The run's process group is ended only
   when the run is cancelled (`internal/lima`, `RunIO` and `endRun`), which is what Ctrl-C
   and a dropped ssh session need. A process a task started and did not wait for therefore
-  keeps running in the guest after its task exits, and can wait for the next task's token
-  file to appear.
+  keeps running in the guest after its task exits, and can wait for the next task's work
+  to appear in the shared home.
 - **State outlives a normal exit.** A task can write into the shared home and into another
   task's clone. A git hook, `core.hooksPath` or `core.fsmonitor` in a clone's
-  `.git/config`, the home's own `.gitconfig` or `.profile`: the next task's fetch, switch
-  and push run all of it, as `agent`, with that task's fresh token already on disk.
+  `.git/config`, the home's own `.gitconfig` or `.profile`: the next task's clone,
+  switch and bundle-out run all of it, as `agent`. With no token in the guest there
+  is no credential for that code to reach, and the host pushes only the one ref a
+  checked bundle names - but the code still runs, and what it does to the next
+  task's commits is the next task's problem until the guest goes away.
 
-Two stopgaps close it, and neither changes the token path or the broker's rules:
+Two stopgaps close the cross-repository case, and neither changes the token path or
+the broker's rules. The bundle transfer and this destroy step hold together as a
+pair: the bundle is what keeps a credential out of a guest whose disk outlives a
+run, and the destroy is what keeps one task's leftover code out of another
+repository's clone:
 
 - `run`, `down` and `destroy` take an exclusive `flock(2)` on
   `<config dir>/crew-sandbox/guest-<hex-encoded name>.lock` before they touch the guest,
@@ -329,7 +346,7 @@ Two stopgaps close it, and neither changes the token path or the broker's rules:
   releases it when the holder exits for any reason, including SIGKILL, so a crashed run
   leaves no stale lock to recover by hand and no timeout to guess at. A leftover lock
   file gates nothing.
-- A repository-mode run destroys the guest before it installs the run's credential,
+- A repository-mode run destroys the guest before it sends its bundle in,
   whenever the repository the guest holds is not the one the run is for. The host keeps
   which repository the guest's disk belongs to, keyed by instance name
   (`<config dir>/crew-sandbox/guest-<hex-encoded name>.repository`), and only the host
@@ -350,10 +367,12 @@ it boot.
 
 **What this does not close is a second task in the same repository.** The guest survives a
 same-repository repeat run - that is what makes it cheap - so a process or a git config one
-task left there can still meet the next task's token. Closing that needs the work to stop
-leaving through shared guest state (the bundle-based transfer) and needs a task not to be
-the same unprivileged user as the last one (per-task users); both are separate changes.
-Until they land, a task id is a name, not a boundary between two agents.
+task left there can still meet the next task's clone and bundle-out, and run as `agent`
+while they happen. The bundle path bounds what that buys: there is no token in the guest
+to read, and the host pushes only `agent/<task>` from a bundle it has checked, so
+leftover code cannot widen the push or spend a credential. Closing the rest needs a
+task not to be the same unprivileged user as the last one (per-task users), which is
+separate work. Until it lands, a task id is a name, not a boundary between two agents.
 
 ## 4. Verification
 
@@ -381,7 +400,8 @@ The 3.9 gate is not a `check` phase and `check all` does not run it: it is the G
 `cmd/crew-sandbox`, run by `go test ./...` and by the flake's `checks.unit` (`nix flake
 check`), because it drives the lifecycle against an in-process guest model rather than a
 real VM. It asserts that a process, a tampered clone and a planted file task B leaves do
-not survive into task A's run, and A's token is not read; that a second run is refused
+not survive into task A's run, and the bundle A's run was sent is not read by that
+process; that a second run is refused
 while one is resident; that a killed lock holder leaves no stale lock; that a repository
 change destroys the guest and a repeat run does not; that a guest whose host record is
 missing or unparsable is destroyed too; that a forged guest record does not keep the
@@ -467,6 +487,23 @@ the code before it, reporting a live process, the tampering executing (`profile`
 `fsmonitor`, `pre-push`), the token read from the file, and the planted file still present,
 and passes after.
 
+**A credential helper in the guest still hands the token to the guest.** Repository mode
+first handed the guest a token behind a credential helper file, refreshed it for the
+push, and took it back out at teardown. Every safeguard on that path - the helper
+answering only git, the file removed on every exit, the guest destroyed on a
+repository change - existed because the token was in the guest at all: a leftover
+process only had to wait for the file, and leftover git configuration only had to
+point git at its own helper. Fixed by removing the token path rather than guarding
+it: the host fetches into a bare scratch repository it owns, sends the guest a
+bundle, takes a bundle naming only `refs/heads/agent/<task>` back, and makes the
+only push itself, from the scratch repository, with tokens minted and revoked on
+the host. The residency lock and the destroy-on-repository-change stopgap in 3.9
+stay, because the guest's disk still outlives a run and leftover code in it would
+still run as the next task's git. The gate above now waits for the next task's
+bundle file instead of a token file, and still passes: no leftover process
+survives a repository change, and no tampering task B planted executes in task A's
+clone or bundle-out.
+
 **Gate scripts were staged in an agent-writable directory.** The gate copied its
 scripts to `/tmp` and ran them as root. A crewmate could pre-create the path. It
 failed closed — rsync refused to clobber — but the failure read as broken
@@ -481,8 +518,10 @@ on tmpfs and treating a failed copy as a named tampering failure.
 - **Tasks of one repository share the guest.** 3.9 destroys the guest when the repository
   changes, which closes the cross-repository case, but two tasks in the same repository
   still share one home, one disk and one `agent` account, so a process or a git config one
-  of them leaves can meet the next one's token. The bundle-based transfer and per-task
-  users are the changes that close it; neither is built.
+  of them leaves can meet the next one's clone and bundle-out. The bundle transfer (3.5)
+  is built and bounds it - no token is in the guest to steal, and the host pushes only
+  the one checked ref - but leftover code still runs as `agent` during the next task's
+  git work. Per-task users are the change that closes the rest; they are not built.
 - **The Nix store is owned by the agent.** The guest uses single-user Nix, so `/nix`
   and `/nix/store` belong to `agent` and a crewmate can replace the very tools it
   runs. The `toolchain` gate proves each tool *resolves under* `/nix/store`, and

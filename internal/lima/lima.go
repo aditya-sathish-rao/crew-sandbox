@@ -381,7 +381,7 @@ func (g Guest) Stop() error {
 // Destroy deletes the instance and its disk. It is the only operation that
 // discards guest state, and it has two callers: `crew-sandbox destroy`, and a
 // repository-mode run in cmd/crew-sandbox, which destroys a guest that holds another
-// repository before it hands over a fresh credential, and warns first.
+// repository before it trusts its disk again, and warns first.
 func (g Guest) Destroy() error {
 	_, err := g.run("delete", "--force", g.Name)
 	return err
@@ -414,15 +414,34 @@ func (g Guest) Run(argv []string, workdir string) (string, error) {
 // RunInput runs argv in the guest as the unprivileged `agent` account with input
 // as its standard input, and returns its stdout.
 //
-// It exists for the one value that has to cross the boundary without being a
-// command argument and without landing on a host file: a task's token, whose guest
-// copy is written by a command whose stdin is this string. Passing it through
-// stdin keeps it out of every argv on both sides, where ps would show it.
+// It exists for the value that has to cross the boundary without being a command
+// argument and without landing on a host file: a bundle's bytes, whose guest copy
+// is written by a command whose stdin is this string. Passing it through stdin
+// keeps it out of every argv on both sides, where ps would show it.
 func (g Guest) RunInput(argv []string, workdir, input string) (string, error) {
 	if len(argv) == 0 {
 		return "", errors.New("no command given")
 	}
 	return g.runWith(g.shellArgs(asAgent(argv, workdir)), input)
+}
+
+// RunInputBytes is RunInput for bytes that are not text: a git bundle is binary,
+// and carrying it in a string would invite a caller to print, trim or re-encode
+// it somewhere along the way.
+func (g Guest) RunInputBytes(argv []string, workdir string, input []byte) ([]byte, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("no command given")
+	}
+	return g.runWithBytes(g.shellArgs(asAgent(argv, workdir)), input)
+}
+
+// RunBytes is Run for output that is not text, for the same reason RunInputBytes
+// exists: a bundle the guest writes to its stdout comes back byte for byte.
+func (g Guest) RunBytes(argv []string, workdir string) ([]byte, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("no command given")
+	}
+	return g.runWithBytes(g.shellArgs(asAgent(argv, workdir)), nil)
 }
 
 // runToken names one run. It has to be unguessable enough that another process in
@@ -741,9 +760,17 @@ func (g Guest) run(args ...string) (string, error) {
 // runWith is run with an optional stdin. Both output paths share it so a failure
 // reads the same whether or not the command was fed something.
 func (g Guest) runWith(args []string, stdin string) (string, error) {
+	out, err := g.runWithBytes(args, []byte(stdin))
+	return string(out), err
+}
+
+// runWithBytes is runWith for stdin and stdout that are bytes rather than text.
+// An empty stdin and a nil stdin are the same thing to exec, which is why Run
+// can pass nil here.
+func (g Guest) runWithBytes(args []string, stdin []byte) ([]byte, error) {
 	cmd := exec.Command(g.binary(), args...)
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
+	if len(stdin) != 0 {
+		cmd.Stdin = bytes.NewReader(stdin)
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -753,11 +780,11 @@ func (g Guest) runWith(args []string, stdin string) (string, error) {
 		// command's own status instead of collapsing every failure to 1.
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
-			return stdout.String(), fmt.Errorf("limactl %s: %w", args[0], err)
+			return stdout.Bytes(), fmt.Errorf("limactl %s: %w", args[0], err)
 		}
-		return stdout.String(), fmt.Errorf("limactl %s: %s: %w", args[0], msg, err)
+		return stdout.Bytes(), fmt.Errorf("limactl %s: %s: %w", args[0], msg, err)
 	}
-	return stdout.String(), nil
+	return stdout.Bytes(), nil
 }
 
 func isNotInstalled(err error) bool {

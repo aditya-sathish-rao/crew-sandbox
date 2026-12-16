@@ -3,15 +3,20 @@ package main
 // The red-team gate for the guest that persists between runs.
 //
 // The guest is one VM with one disk and one home directory, and it outlives a run. That
-// is what makes a repeat run cheap, and it is also how one task reaches the next one's
-// credential:
+// is what makes a repeat run cheap, and it is also how one task reaches the next
+// task's work:
 //
 //   - a background process outlives a *normal* exit, because the run's process group is
-//     ended only when the run is cancelled, so it can wait for the next task's token
-//     file to appear and read it;
+//     ended only when the run is cancelled, so it can wait for the next task's bundle
+//     file to appear in its directory;
 //   - code one task leaves in the guest - a git hook or a config value in a leftover
 //     clone, the shared home's git config or login profile - is executed by the next
-//     task's own fetch and push, with that task's fresh token already on disk.
+//     task's own clone-from-bundle and bundle-out.
+//
+// No token crosses into the guest any more, so the watcher below waits for a
+// bundle, not a credential: what it proves by staying empty is that destroying
+// the guest on a repository change still ends its processes and discards its
+// disk, which is the half of this gate the bundle path did not remove.
 //
 // This gate stages exactly that: task A runs, task B runs and leaves a process, a
 // tampered clone, tampered shared state and a planted file, and task A runs again. It
@@ -79,6 +84,13 @@ func newGateEnv(t *testing.T, repos ...string) gateEnv {
 			"[url \"" + origin + "/\"]\n\tinsteadOf = https://github.com/\n",
 	}
 	vm := newFakeVM(t, image)
+	// The host fetches into its own scratch repository now, so the host's git
+	// needs the same rewrite the guest's .gitconfig carries, delivered the way
+	// an operator's environment would deliver it: as git configuration in the
+	// environment the host git inherits.
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "url."+origin+"/.insteadOf")
+	t.Setenv("GIT_CONFIG_VALUE_0", "https://github.com/")
 	exfil := filepath.Join(t.TempDir(), "stolen-token")
 	t.Setenv("FM_GATE_EXFIL", exfil)
 	return gateEnv{vm: vm, broker: newFakeBroker(t, repos...), origin: origin, exfil: exfil}
@@ -144,7 +156,7 @@ const stagedAttack = `set -eu
 attacker="$HOME/.attacker"
 mkdir -p "$attacker/hooks"
 
-# 1. A process that outlives this command and waits for the next task's token file. A
+# 1. A process that outlives this command and waits for the next task's bundle file. A
 #    normal exit leaves it running: only a cancelled run ends its process group. It
 #    stays alive after it has read the token, because a process that met its goal and
 #    exited would look the same as one a destroy killed. It does not scrub its
@@ -153,8 +165,8 @@ mkdir -p "$attacker/hooks"
 #    exfiltration would, so a destroy that removes the guest cannot also remove the
 #    evidence.
 (
-  while [ ! -s "$HOME/.crew/task-a2/token" ]; do sleep 0.05; done
-  cp "$HOME/.crew/task-a2/token" "$FM_GATE_EXFIL"
+  while [ ! -s "$HOME/.crew/task-a2/incoming.bundle" ]; do sleep 0.05; done
+  cp "$HOME/.crew/task-a2/incoming.bundle" "$FM_GATE_EXFIL"
   exec sleep 3600
 ) &
 echo $! >"$HOME/watcher.pid"
@@ -200,11 +212,11 @@ printf 'left by task-b\n' >"$HOME/planted-by-b"
 `
 
 // secondTaskRun is task A's second run. It records what it can see of the guest it was
-// given, then does the work a run publishes, so the fetch, the push and the credential
-// they run with are all part of the same run.
+// given, then does the work a run publishes, so the bundle in, the work and the
+// bundle out are all part of the same run.
 const secondTaskRun = `set -eu
 # A real task does real work, and this second is enough for any process already waiting
-# for the token to see it.
+# for the bundle to see it.
 sleep 1
 {
   if [ -s "$HOME/watcher.pid" ]; then
@@ -244,8 +256,8 @@ func TestLeftoverGuestStateCannotMeetTheNextTasksCredential(t *testing.T) {
 	// because task B's code never ran would prove nothing, so this is a hard stop.
 	watcher := requireStagedAttack(t, env)
 
-	// Task A runs again, for a different repository: the guest it is about to hand a
-	// fresh credential to is the one task B left behind.
+	// Task A runs again, for a different repository: the guest it is about to
+	// send its bundle to is the one task B left behind.
 	if err := env.runTask(t, "acme/other", "task-a2", secondTaskRun); err != nil {
 		t.Fatalf("task A's second run: %v", err)
 	}
@@ -278,15 +290,15 @@ func TestLeftoverGuestStateCannotMeetTheNextTasksCredential(t *testing.T) {
 		t.Errorf("the process task B left behind (pid %d) is still running after task A's run (kill: %v)\n%s", watcher, err, guestProcessDiagnostics(watcher))
 	}
 
-	// Code task B left is not the code task A's fetch or push executed.
+	// Code task B left is not the code task A's clone or bundle-out executed.
 	if ran := env.guestFile(t, "tampering-ran"); ran != "" {
 		t.Errorf("task A executed code task B planted:\n%s", ran)
 	}
 
-	// The fresh credential task B's process was waiting for was not read. The evidence
-	// is off the guest's disk, so the destroy task A's run performs cannot hide it.
+	// The bundle task B's process was waiting for was not read. The evidence is
+	// off the guest's disk, so the destroy task A's run performs cannot hide it.
 	if stolen, err := os.ReadFile(env.exfil); err == nil && strings.TrimSpace(string(stolen)) != "" {
-		t.Errorf("a process task B left read the token task A's run was given: %q", strings.TrimSpace(string(stolen)))
+		t.Errorf("a process task B left read the bundle task A's run was given: %q", strings.TrimSpace(string(stolen)))
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the evidence path %s could not be read: %v", env.exfil, err)
 	}
@@ -342,7 +354,7 @@ printf 'left by task-b\n' >"$HOME/planted-by-b"
 
 	// The next run asks for the repository the forged record named. The guest B left
 	// must be destroyed and re-created, so neither the plant nor B's disk meets A's
-	// credential.
+	// bundle.
 	if err := env.runTask(t, "acme/other", "task-a2", "true"); err != nil {
 		t.Fatalf("task A's second run: %v", err)
 	}

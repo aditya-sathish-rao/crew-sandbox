@@ -127,25 +127,30 @@ write .git/hooks, .git/config (core.fsmonitor, core.hooksPath), a Makefile or an
 there.
 
 --repository is the same job with no mount at all, and it is the mode to prefer. The
-guest clones OWNER/NAME into /home/agent/work/<task> with a token the broker mints for
-that repository alone, the command runs in the clone as the agent account, and the work
-leaves as refs/heads/agent/<task>, pushed with a fresh token the broker mints for the
-same task and repository just before the push, because the clone's token lives one
-hour. That token is then revoked. Nothing reaches the host until the operator merges a
-pull request. It refuses to start when the broker is unreachable or the repository is
-not on the broker's allowlist, and it takes one repository: one token, one repository,
-one branch.
+host fetches OWNER/NAME into a bare scratch repository it owns, sends the guest a
+git bundle, and the guest clones that bundle into /home/agent/work/<task>. The
+command runs in the clone as the agent account, and the work leaves as a bundle
+naming only refs/heads/agent/<task>. The host checks that bundle, takes the one
+branch into its scratch repository, and pushes only that ref, with a token the
+broker mints for that repository alone and that is revoked as soon as the push is
+done. No GitHub token and no credential helper is ever written inside the guest.
+Nothing reaches the host until the operator merges a pull request. It refuses to
+start when the broker is unreachable or the repository is not on the broker's
+allowlist, and it takes one repository: one repository, one branch. The guest
+cannot fetch or push in the middle of a run - the bundle is the repository as the
+host fetched it when the run started - and submodules and Git LFS objects are
+not carried by a bundle.
 
 A run is the only task in the guest at a time: run, down and destroy take an exclusive lock
 on it and refuse while another task is resident. The kernel releases that lock when its
 holder exits, including a crash, so there is no stale lock to clear. A repository-mode run
-also destroys the guest before it installs the run's credential whenever the guest holds a
+also destroys the guest before it trusts its disk whenever the guest holds a
 different repository than the one the run is for, or whenever the host has no usable
 record of which repository it holds: a record that is missing, unreadable or not
 OWNER/NAME is unknown, and an unknown guest is destroyed rather than trusted, including
 one that up --workspace ... --writable created. The guest's disk is where a task leaves
-processes, clones and git configuration, and the next task's fetch and push would run them
-with its fresh token. A repeat run of the same repository keeps the guest, and the first
+processes, clones and git configuration, and the next task's clone and bundle-out would
+run them. A repeat run of the same repository keeps the guest, and the first
 run after a repository change pays a create, a boot and a provision.
 
 The model gateway has no hardcoded vendor: it forwards to whatever --model-upstream
