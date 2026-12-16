@@ -84,6 +84,15 @@ type Guest struct {
 	// sees nothing of the host, which is the default the embedded definition
 	// already encodes.
 	Mounts []Mount
+	// CPUs, MemoryBytes and DiskBytes are the sizes this run asks for. Zero asks
+	// for nothing: at creation the default applies, and on an existing instance
+	// the size Lima recorded at creation stands - so a later run that asks for
+	// nothing does not try to resize a guest it did not create. A non-zero size
+	// is fixed at creation like a mount: Start refuses it on an instance that
+	// already exists with another.
+	CPUs        int
+	MemoryBytes int64
+	DiskBytes   int64
 	// Limactl is the binary to invoke. Empty means "limactl" from PATH.
 	Limactl string
 	// SSH is the ssh client Attach invokes. Empty means "ssh" from PATH.
@@ -133,35 +142,53 @@ func (g Guest) definition() []byte {
 // every other failure reports itself, so a named lookup cannot tell the two apart.
 // Listing all and looking for the name can.
 func (g Guest) Status() (Status, error) {
+	info, found, err := g.instance()
+	if err != nil || !found {
+		return StatusUnknown, err
+	}
+	return Status(info.Status), nil
+}
+
+// instanceInfo is the part of one `limactl list --format json` object the
+// lifecycle reads: whether the instance is there, its status, and the sizes
+// Lima recorded when it was created.
+type instanceInfo struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	CPUs   int    `json:"cpus"`
+	Memory int64  `json:"memory"`
+	Disk   int64  `json:"disk"`
+}
+
+// instance finds this instance in Lima's list. found is false, with no error,
+// when it is absent; a list that cannot be read is an error, never an absence.
+func (g Guest) instance() (instanceInfo, bool, error) {
 	out, err := g.run("list", "--format", "json")
 	if err != nil {
 		if isNotInstalled(err) {
-			return StatusUnknown, ErrNotInstalled
+			return instanceInfo{}, false, ErrNotInstalled
 		}
-		return StatusUnknown, fmt.Errorf("limactl list --format json: %w", err)
+		return instanceInfo{}, false, fmt.Errorf("limactl list --format json: %w", err)
 	}
-	return parseInstanceList(out, g.Name)
+	return parseInstance(out, g.Name)
 }
 
-// parseInstanceList reads what `limactl list --format json` prints: JSON lines, one
+// parseInstance reads what `limactl list --format json` prints: JSON lines, one
 // bare object per instance. An instance that is absent from the list answers
-// StatusUnknown with no error; a line that is not an object is an error, because a
+// found=false with no error; a line that is not an object is an error, because a
 // list this package cannot read must not be mistaken for an instance that is gone.
-func parseInstanceList(out, name string) (Status, error) {
+func parseInstance(out, name string) (instanceInfo, bool, error) {
 	decoder := json.NewDecoder(strings.NewReader(out))
 	for {
-		var instance struct {
-			Name   string `json:"name"`
-			Status string `json:"status"`
-		}
+		var instance instanceInfo
 		if err := decoder.Decode(&instance); err != nil {
 			if errors.Is(err, io.EOF) {
-				return StatusUnknown, nil
+				return instanceInfo{}, false, nil
 			}
-			return StatusUnknown, fmt.Errorf("limactl list --format json: %w", err)
+			return instanceInfo{}, false, fmt.Errorf("limactl list --format json: %w", err)
 		}
 		if instance.Name == name {
-			return Status(instance.Status), nil
+			return instance, true, nil
 		}
 	}
 }
@@ -179,7 +206,8 @@ var ErrMountsNotApplied = errors.New("mounts cannot be added to an existing inst
 // and the existing instance does not already have them, Start refuses rather than
 // running the command without the workspace. An instance that already carries the
 // requested mount is fine: the second and later runs of the same workspace must
-// work, not fail.
+// work, not fail. Sizes are the same: honoured at creation, and a size asked for
+// on an existing instance that was created with another is refused.
 func (g Guest) Start() error {
 	return g.start(true)
 }
@@ -196,15 +224,25 @@ func (g Guest) StartForAttach() error {
 }
 
 func (g Guest) start(validateMounts bool) error {
-	status, err := g.Status()
+	if err := g.requestedSizes().validate(); err != nil {
+		return err
+	}
+	info, found, err := g.instance()
 	if err != nil {
 		return err
 	}
-	if status == StatusUnknown {
+	if !found {
 		return g.create()
 	}
+	status := Status(info.Status)
 
 	if validateMounts {
+		if mismatch := sizeMismatch(g.requestedSizes(), Sizes{CPUs: info.CPUs, MemoryBytes: info.Memory, DiskBytes: info.Disk}); mismatch != "" {
+			return fmt.Errorf(
+				"%w: %s (%s); sizes are fixed when the guest is created - a disk cannot be shrunk, and growing one needs a recreate - so destroy then up to create it with the requested sizes",
+				ErrSizesNotApplied, g.Name, mismatch,
+			)
+		}
 		applied, err := g.appliedMounts()
 		if err != nil {
 			return err
@@ -330,6 +368,9 @@ func (g Guest) create() error {
 	}
 
 	args := []string{"create", "--tty=false", "--name", g.Name}
+	for _, override := range g.sizeOverrides() {
+		args = append(args, "--set", override)
+	}
 	for _, m := range g.Mounts {
 		args = append(args, "--set", mountOverride(m))
 	}

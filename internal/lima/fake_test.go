@@ -59,7 +59,9 @@ func fakeLimactl(t *testing.T, status string, mounts ...Mount) string {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "limactl")
 
-	json := `{"name":"crew-test","status":"` + status + `","config":{"mounts":[`
+	// The sizes are the embedded definition's, as a guest created from it reports
+	// them: 4 cpus, 6GiB of memory, 30GiB of disk, in bytes.
+	json := `{"name":"crew-test","status":"` + status + `","cpus":4,"memory":6442450944,"disk":32212254720,"config":{"mounts":[`
 	for i, m := range mounts {
 		if i > 0 {
 			json += ","

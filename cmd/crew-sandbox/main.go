@@ -55,6 +55,9 @@ run flags:
                     config directory's crew-sandbox/broker.sock)
   --name NAME       Lima instance name (default: crew-sandbox)
   --workdir DIR     directory inside the guest to run in
+  --cpus N          guest CPUs at creation (default: 4)
+  --memory SIZE     guest memory at creation, e.g. 8GiB (default: 6GiB)
+  --disk SIZE       guest disk at creation, e.g. 40GiB (default: 30GiB)
 
 attach flags:
   --name NAME       Lima instance name (default: crew-sandbox)
@@ -75,6 +78,9 @@ broker flags:
 
 check flags:
   --name NAME            Lima instance name (default: crew-sandbox)
+  --cpus N               CPUs the guest must report (default: 4)
+  --memory SIZE          memory the guest must report (default: 6GiB)
+  --disk SIZE            disk the guest must report (default: 30GiB)
   --workspace DIR        the host directory the guest already mounts, if any
   --writable             that mount is read-write rather than read-only
   --repository OWNER/NAME  the guest was set up for repository mode (no host mount)
@@ -105,6 +111,15 @@ The guest sees nothing of the host unless --workspace is given. That is the
 boundary: a workspace mount is the one deliberate exception, and it is read-only
 unless --writable is passed. Commands run as the unprivileged agent account, never
 as the Lima admin account.
+
+--cpus, --memory and --disk are creation-time sizes, on up and run only. A guest
+created with them reports them for its whole life, and a later run that asks for
+nothing keeps them; asking for a different size on an existing guest is refused,
+because sizes are fixed at creation - a disk cannot be shrunk, and growing one
+needs a recreate - so the remedy is destroy then up. check asserts the sizes a
+guest reports against --cpus/--memory/--disk (and their CREW_CPUS, CREW_MEMORY
+and CREW_DISK environment spellings), so a drifted instance fails the gate
+instead of passing silently.
 
 attach is the interactive counterpart to run. run forces --tty=false because its
 output is data, so it cannot carry a full-screen program; attach allocates a pty
@@ -235,6 +250,60 @@ type guestFlags struct {
 	workspace string
 	writable  bool
 	workdir   string
+	// cpus, memoryBytes and diskBytes are what this run asked for; zero asked
+	// for nothing, which is not the same as asking for the default (see
+	// lima.Guest).
+	cpus        int
+	memoryBytes int64
+	diskBytes   int64
+}
+
+// cpuFlag and byteSizeFlag are the --cpus/--memory/--disk flags. They parse at
+// the CLI boundary - a positive count, and a size in bytes - so a guest is
+// never asked for a size this tool could not read back from Lima.
+type cpuFlag struct{ target *int }
+
+func (f cpuFlag) String() string {
+	if f.target == nil || *f.target == 0 {
+		return ""
+	}
+	return strconv.Itoa(*f.target)
+}
+
+func (f cpuFlag) Set(value string) error {
+	n, err := strconv.Atoi(value)
+	if err != nil || n <= 0 {
+		return fmt.Errorf("--cpus %q is not a positive count", value)
+	}
+	*f.target = n
+	return nil
+}
+
+type byteSizeFlag struct{ target *int64 }
+
+func (f byteSizeFlag) String() string {
+	if f.target == nil || *f.target == 0 {
+		return ""
+	}
+	return lima.FormatSize(*f.target)
+}
+
+func (f byteSizeFlag) Set(value string) error {
+	bytes, err := lima.ParseSize(value)
+	if err != nil {
+		return fmt.Errorf("--memory/--disk %s: %w", value, err)
+	}
+	*f.target = bytes
+	return nil
+}
+
+// bindSizes binds the creation-time size flags. Only up and run bind them:
+// down, destroy, status and attach size nothing, and accepting the flags there
+// would suggest a resize they cannot perform.
+func (f *guestFlags) bindSizes(fs *flag.FlagSet) {
+	fs.Var(cpuFlag{&f.cpus}, "cpus", "guest CPUs at creation (default 4)")
+	fs.Var(byteSizeFlag{&f.memoryBytes}, "memory", "guest memory at creation, e.g. 8GiB (default 6GiB)")
+	fs.Var(byteSizeFlag{&f.diskBytes}, "disk", "guest disk at creation, e.g. 40GiB (default 30GiB)")
 }
 
 func (f *guestFlags) bind(fs *flag.FlagSet) {
@@ -244,10 +313,16 @@ func (f *guestFlags) bind(fs *flag.FlagSet) {
 	fs.StringVar(&f.workdir, "workdir", "", "directory inside the guest to run in")
 }
 
-// guest builds the Lima handle from the flags. The workspace mount is the only
-// per-run variation; everything else comes from the embedded definition.
+// guest builds the Lima handle from the flags. The workspace mount and the
+// requested sizes are the per-run variations; everything else comes from the
+// embedded definition.
 func (f *guestFlags) guest() (lima.Guest, error) {
-	g := lima.Guest{Name: f.name}
+	g := lima.Guest{
+		Name:        f.name,
+		CPUs:        f.cpus,
+		MemoryBytes: f.memoryBytes,
+		DiskBytes:   f.diskBytes,
+	}
 	if f.workspace == "" {
 		return g, nil
 	}
@@ -458,6 +533,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	var f guestFlags
 	f.bind(fs)
+	f.bindSizes(fs)
 	var repositories repositoryList
 	fs.Var(&repositories, "repository", "OWNER/NAME repository to clone inside the guest; no host mount")
 	task := fs.String("task", "", "task id for the clone directory and the pushed branch")
@@ -558,6 +634,7 @@ func cmdUp(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	var f guestFlags
 	f.bind(fs)
+	f.bindSizes(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -840,6 +917,9 @@ func cmdProxy(ctx context.Context, args []string) error {
 func cmdCheck(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("check", flag.ContinueOnError)
 	name := fs.String("name", "crew-sandbox", "Lima instance name")
+	cpus := fs.String("cpus", envOr("CREW_CPUS", "4"), "CPUs the guest must report")
+	memory := fs.String("memory", envOr("CREW_MEMORY", "6GiB"), "memory the guest must report, e.g. 8GiB")
+	disk := fs.String("disk", envOr("CREW_DISK", "30GiB"), "disk the guest must report, e.g. 40GiB")
 	workspace := fs.String("workspace", envOr("CREW_WORKSPACE", ""), "host directory the guest mounts, if any")
 	writable := fs.Bool("writable", os.Getenv("CREW_WRITABLE") == "true", "the workspace mount is read-write")
 	repository := fs.String("repository", envOr("CREW_REPOSITORY", ""), "OWNER/NAME the guest cloned for repository mode")
@@ -882,6 +962,21 @@ func cmdCheck(ctx context.Context, args []string) error {
 	if *repository != "" && !repositoryPattern.MatchString(*repository) {
 		return fmt.Errorf("check: --repository %s is not OWNER/NAME", *repository)
 	}
+	// The sizes are parsed here, at the boundary, and handed to the gate as the
+	// byte counts Lima reports, so the gate compares numbers rather than
+	// spellings: 8192MiB asked for and 8GiB reported is a match.
+	wantCPUs, err := strconv.Atoi(*cpus)
+	if err != nil || wantCPUs <= 0 {
+		return fmt.Errorf("check: --cpus %q is not a positive count", *cpus)
+	}
+	wantMemory, err := lima.ParseSize(*memory)
+	if err != nil {
+		return fmt.Errorf("check: --memory %s: %w", *memory, err)
+	}
+	wantDisk, err := lima.ParseSize(*disk)
+	if err != nil {
+		return fmt.Errorf("check: --disk %s: %w", *disk, err)
+	}
 
 	dir, err := os.MkdirTemp("", "crew-gates-")
 	if err != nil {
@@ -914,6 +1009,9 @@ func cmdCheck(ctx context.Context, args []string) error {
 	cmd.Env = append(os.Environ(),
 		"CREW_SELF="+self,
 		"CREW_NAME="+*name,
+		"CREW_CPUS="+strconv.Itoa(wantCPUs),
+		"CREW_MEMORY_BYTES="+strconv.FormatInt(wantMemory, 10),
+		"CREW_DISK_BYTES="+strconv.FormatInt(wantDisk, 10),
 		"CREW_WORKSPACE="+*workspace,
 		"CREW_WRITABLE="+strconv.FormatBool(*writable),
 		"CREW_REPOSITORY="+*repository,
