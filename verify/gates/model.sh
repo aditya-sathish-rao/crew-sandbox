@@ -58,7 +58,7 @@ fi
 
 # A missing file is the guest configuration not having been applied, which is worth
 # saying: the boundary is intact and the fleet has nowhere to point.
-missing() { flunk "$1 (no ${2}; apply the guest configuration — see README, 'Applying it to the guest')"; }
+missing() { flunk "$1 (no ${2}; apply the guest configuration with crew-sandbox apply - see README, 'Applying it to the guest')"; }
 
 if [[ ! -f "$models" ]]; then
   missing "the model client's provider points at the gateway" "$models"

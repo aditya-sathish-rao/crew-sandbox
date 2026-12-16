@@ -516,19 +516,26 @@ on tmpfs and treating a failed copy as a named tampering failure.
   headless` reports what the machine is actually set to, including those settings and the
   two services; it sets nothing and does not prove the machine survives a power cut,
   which stays a step someone runs by hand.
-- **Phase 4's fleet is the consumer's.** The guest module installs no tools and sets
-  no git identity. A consumer supplies herdr, firstmate and the rest through
-  `extraPackages`, and `crew-sandbox check toolchain --expected-tools …` asserts only
-  that those names resolve under `/nix/store`. A guest with no fleet still passes
-  every boundary gate, because the boundary does not depend on the fleet — so a
-  passing `check toolchain` is not evidence that the fleet is installed.
-- **Nothing applies the guest configuration for you.** This repository exports
-  `homeManagerModules.default`; it does not run `home-manager switch`. Lima fixes
-  mounts at creation and the guest has no host mount, so the consumer applies its own
-  pinned `agent@aarch64-linux` generation from inside the guest, as `agent` — see the
-  README's "Applying it to the guest". There is no `crew-sandbox apply` command. The
-  `model` gate fails until `~/.pi/agent/models.json` and `settings.json` exist, which
-  only a successful activation produces; it does not compare generation identities.
+- **Phase 4's fleet is the consumer's.** The guest module installs no fleet tools:
+  a consumer supplies herdr, firstmate and the rest through `extraPackages`, and
+  `crew-sandbox check toolchain --expected-tools …` (or `apply --expected-tools …`)
+  asserts only that those names resolve under `/nix/store`. The module does set the
+  guest's git identity (`nix/guest`, mirrored by lima.yaml's provision in
+  `/etc/gitconfig`), attributed to the agent account and never to the operator. A
+  guest with no fleet still passes every boundary gate, because the boundary does not
+  depend on the fleet - so a passing `check toolchain` is not evidence that the fleet
+  is installed.
+- **Applying the guest configuration is the consumer flake's to name.** This
+  repository exports `homeManagerModules.default` and carries no fleet and no flake
+  reference of its own, so `crew-sandbox apply --flake REF` takes the consumer's
+  pinned `agent@aarch64-linux` reference as its input, switches it inside the guest
+  as `agent`, and verifies the activation landed (the pi files, a git identity, and
+  any `--expected-tools` under `/nix/store`). Lima fixes mounts at creation and the
+  guest has no host mount, so the flake is fetched inside the guest through the
+  proxy door - see the README's "Applying it to the guest". The `model` gate still
+  fails until `~/.pi/agent/models.json` and `settings.json` exist; neither gate
+  compares generation identities, so a stale generation that still produces those
+  files passes both.
 - **A CONNECT proxy cannot see inside TLS.** The guarantee is "only allowlisted
   hostnames", not "only their ordinary traffic". A client can use a permitted name
   for something else in two ways: it can skip certificate validation and talk to

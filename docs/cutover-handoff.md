@@ -235,14 +235,14 @@ This needs a running guest and vault approvals. Expect prompts.
 These are real differences between the old CLI and the new one. Decide each explicitly;
 do not let them pass silently.
 
-### 4.1 The new CLI has no `kill`, `ruleset`, or `apply`
+### 4.1 The new CLI has no `kill` or `ruleset`
 
 | Old command | New equivalent | Status |
 | --- | --- | --- |
 | `kill` | `down` — stops the guest, **then** revokes broker tokens | Covered, renamed |
 | `shell` | `attach` — an interactive `ssh -tt` session as `agent` | Covered, renamed |
 | `ruleset <repo>` | none | **Missing.** The ruleset JSON ships at `verify/gates/broker-ruleset.json` but nothing applies it |
-| `apply` | none | Deliberate — see README "Applying it to the guest" |
+| `apply` | `apply --flake REF` - switches a consumer flake's guest generation and verifies it landed | Covered - see README "Applying it to the guest" |
 
 `kill` → `down` is fine: `cmdDown` stops first, then revokes, for the same reason the old
 `kill` did. But `ruleset` has no replacement, and the branch ruleset is the human-merge
