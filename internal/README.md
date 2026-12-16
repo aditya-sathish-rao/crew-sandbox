@@ -10,6 +10,7 @@ point for the invariants in [SECURITY.md](../SECURITY.md).
 | `broker/` | The GitHub token broker. Wraps the ported `broker.mjs` and supplies its key from a provider. |
 | `proxy/` | The egress proxy and model gateway. Wraps the ported `proxy.mjs` and supplies its allowlist and key. |
 | `allowlist/` | The egress and repo allowlists, embedded. The only copy of either file. |
+| `workspace/` | Which host directories a guest may see: the workspace root allowlist and the denylist backstop. |
 
 The `.mjs` files are ported from `agentic-dev-env/nix/crew-sandbox/`. They are
 embedded in the Go binary, so a built binary cannot be pointed at a different script by
