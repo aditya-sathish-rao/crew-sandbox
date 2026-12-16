@@ -34,6 +34,7 @@ import (
 const usage = `usage: crew-sandbox <command> [flags] [-- args]
 
   run      start the guest if needed and run a command inside it
+  apply    switch the guest to a consumer flake's agent generation and verify it landed
   attach   open an interactive session in the guest as the agent account
   up       create the guest if missing and start it
   down     stop the guest and revoke the broker's tokens
@@ -58,6 +59,15 @@ run flags:
   --cpus N          guest CPUs at creation (default: 4)
   --memory SIZE     guest memory at creation, e.g. 8GiB (default: 6GiB)
   --disk SIZE       guest disk at creation, e.g. 40GiB (default: 30GiB)
+
+apply flags:
+  --flake REF       consumer flake reference for the guest configuration, e.g.
+                    github:OWNER/REPO#agent@aarch64-linux (required)
+  --home-manager REF  home-manager flake providing the switch CLI (default: the
+                    release-26.05 pin this repository's flake.nix names)
+  --expected-tools LIST  space-separated tools that must resolve under /nix/store
+                    after the switch, e.g. "pi herdr"
+  --name NAME       Lima instance name (default: crew-sandbox)
 
 attach flags:
   --name NAME       Lima instance name (default: crew-sandbox)
@@ -224,6 +234,8 @@ func run(args []string) error {
 	switch command {
 	case "run":
 		return cmdRun(ctx, rest)
+	case "apply":
+		return cmdApply(ctx, rest)
 	case "attach":
 		return cmdAttach(ctx, rest)
 	case "up":

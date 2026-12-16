@@ -10,6 +10,10 @@ for a host directory, read-only unless `--writable` is passed.
 login shell as `agent`. `run` cannot do this, because it forces `--tty=false` so its
 output stays data an orchestrator can read.
 
+`crew-sandbox apply --flake REF` is the activation path: it switches the consumer's
+guest generation inside the guest as `agent` and verifies it landed, so the fleet a
+consumer names in its flake is what the guest actually runs.
+
 The CLI runs on the Mac. It starts and stops the guest, decides what the guest may
 mount and reach, and hands the command to the guest. It never executes the command
 itself, and it never runs inside the guest. Anything that needs to happen inside the

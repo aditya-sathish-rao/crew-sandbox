@@ -45,6 +45,13 @@ let
     "programs.bash.enable" = config.programs.bash.enable;
     "programs.bash.initExtra" = hasNixProfile config.programs.bash.initExtra;
     "programs.bash.profileExtra" = hasNixProfile config.programs.bash.profileExtra;
+    # The guest commits as the agent, not as nobody and not as the operator. The
+    # values are the module's option defaults, which lima.yaml's provision mirrors
+    # in /etc/gitconfig; a consumer may set its own crewSandbox options.
+    "programs.git.enable" = config.programs.git.enable;
+    "programs.git.settings.user.name" = config.programs.git.settings.user.name == "crew agent";
+    "programs.git.settings.user.email" =
+      config.programs.git.settings.user.email == "agent@crew-sandbox.invalid";
     "home.file..pi/agent/models.json" = config.home.file ? ".pi/agent/models.json";
     "home.file..pi/agent/settings.json" = config.home.file ? ".pi/agent/settings.json";
 

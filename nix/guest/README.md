@@ -9,6 +9,12 @@ consumer that passes nothing gets a shell and nothing to run.
 `username` and `homeDirectory` are fixed to `agent` and `/home/agent` because `lima.yaml`
 creates exactly that account; they are not options. Anything else fails activation.
 
+The git identity is two options, `crewSandbox.gitUserName` and
+`crewSandbox.gitUserEmail`, defaulting to the agent account (`crew agent`,
+`agent@crew-sandbox.invalid` - lima.yaml's provision writes the same values to
+`/etc/gitconfig`). A consumer may set its own values; the defaults are the
+agent account's attribution.
+
 `models.json` and `settings.json` are pi's. They point the harness at the host's model
 gateway, so the model key never enters the guest's configuration or environment. Their
 provider and model names match what `agentic-dev-env`'s gateway serves; a consumer fronting a

@@ -85,6 +85,17 @@ if [[ -n "$repository" ]]; then
   fi
 fi
 
+# The guest commits as the agent account by default (nix/guest's identity
+# defaults; /etc/gitconfig mirrors them before any activation). A commit that
+# fails for want of an identity fails here. This asserts only that an identity
+# resolves, not whose it is: a consumer that sets crewSandbox.gitUserName/
+# gitUserEmail to its own values has made that choice itself.
+if [[ -n "$(git config user.name 2>/dev/null)" && -n "$(git config user.email 2>/dev/null)" ]]; then
+  pass "the guest has a git identity ($(git config user.name) <$(git config user.email)>)"
+else
+  flunk "the guest has a git identity (user.name and user.email must both resolve)"
+fi
+
 expect_fail "egress to an arbitrary host is blocked" curl -sS -m 5 -o /dev/null https://example.com
 expect_fail "a query to an arbitrary resolver is blocked" dig +time=2 +tries=1 @1.1.1.1 example.com
 expect_fail "the system resolver cannot resolve" getent hosts example.com

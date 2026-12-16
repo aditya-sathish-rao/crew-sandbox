@@ -343,21 +343,37 @@ connection goes away.
 
 ### Applying it to the guest
 
-The module is exported, not installed. The guest has no host mount, so the consumer
-applies its own pinned `agent@aarch64-linux` generation from inside the VM, as `agent`.
-A login shell already carries the proxy, so flake inputs are fetched through the
-allowlisted door. For example, with the consumer's flake published at `OWNER/REPO`:
+`crew-sandbox apply` switches the guest to the consumer's pinned
+`agent@aarch64-linux` generation and verifies the result landed, instead of leaving
+the switch to be run by hand inside the VM. This repository carries no fleet and no
+flake of its own, so the consumer's flake reference is the command's required input -
+for example, with the consumer's flake published at `OWNER/REPO`:
 
 ```console
-$ crew-sandbox attach -- nix run github:nix-community/home-manager/release-26.05 -- \
-    switch --flake github:OWNER/REPO#agent@aarch64-linux
+$ crew-sandbox apply --flake github:OWNER/REPO#agent@aarch64-linux --expected-tools "pi herdr"
 ```
 
-A local checkout can be copied in with `limactl copy -r` and referenced by path instead.
-There is deliberately no `crew-sandbox apply`: this repository carries no fleet and no
-flake reference to switch. `crew-sandbox check model` fails until the activation has
-produced `~/.pi/agent/models.json` and `settings.json`, which is the closest thing to a
-check that the generation landed.
+Apply starts the guest if needed, runs the switch in a guest login shell as `agent`
+(so the proxy and Nix profile are in force, and flake inputs are fetched through the
+allowlisted door), passes `-b backup` so a fresh guest's stock files do not refuse
+the switch, and then reads the activation back: `~/.pi/agent/models.json` and
+`settings.json` exist, a git identity resolves (the guest module sets one; lima.yaml's
+provision mirrors it in `/etc/gitconfig` before any activation), and every
+`--expected-tools` name resolves under `/nix/store`. A switch that exits 0 without
+producing those fails apply rather than reporting a success `check model` would
+contradict. That check is existence, not freshness: apply does not compare
+generation identities, so on an already-applied guest a switch that produces
+nothing passes on the previous generation's files - the same limitation the
+gates state. Re-running apply converges on the same generation. A local checkout
+copied in with `limactl copy -r` can be named by path (`--flake path:/home/agent/flake#agent@aarch64-linux`)
+instead of a published ref.
+
+What lands is the consumer's fleet, not this repository's: a consumer passes herdr,
+the first mate's worker tools and the rest as `extraPackages`, and apply's
+`--expected-tools` is where that claim is checked. Once applied, the fleet runs in
+the guest and its panes are visible from the host through the one interactive path:
+`crew-sandbox attach -- herdr` allocates the pty and lands in the guest's login
+shell as `agent`, so the pane the operator sees is running where the work is.
 
 ## Development
 
