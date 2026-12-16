@@ -34,8 +34,12 @@ only unattended approvals came from a tool-specific Authorization Gate, and a pe
 gate cannot serve a service that starts before any tool runs.
 
 So a **user agent** is the narrowest thing that works: it runs as the operator inside the
-GUI session, so a vault prompt is answerable and the job can hold a Temporary Access
-Grant. A `LaunchDaemon` would start as root before login and simply fail.
+GUI session, so a vault prompt is answerable. A Temporary Access Grant cannot stand in
+for that answer: plain `av inject` goes through the Direct Secret Gate, and grants
+exclude that gate - they bind to one tool-specific gate, one verified launcher and one
+agent task, for an initial ten active minutes (Automic Vault docs: `domain-language.md`
+"Direct Secret Gate" and "Temporary Access Grant"; `authorization.md` "Temporary
+Access Grants"). A `LaunchDaemon` would start as root before login and simply fail.
 
 The cost is stated rather than hidden: the services start at login, so a Mac that reboots
 unattended has no egress proxy until someone logs in, unless automatic sign-in brings a
