@@ -161,6 +161,24 @@ mounts at creation, so the mount cannot be taken away, and keeping that guest wo
 a host directory attached. A guest with no usable record is not refused; it is destroyed
 and replaced as above, because this version cannot tell what its disk belongs to.
 
+### Guest sizes: `--cpus`, `--memory`, `--disk`
+
+`up` and `run` take creation-time sizes: `--cpus N`, `--memory SIZE` (for example
+`8GiB`) and `--disk SIZE` (for example `40GiB`). The defaults are the embedded
+definition's 4 cpus, 6GiB of memory and 30GiB of disk, so asking for nothing
+creates the guest this tool has always made. The sizes are passed to Lima as
+`--set` overrides on the definition the instance is created from, and Lima
+records them: a later `run` or `up` that asks for nothing keeps the sizes the
+guest was created with, rather than trying to resize it back to the defaults.
+
+Sizes cannot change on an existing guest. A disk cannot be shrunk, and growing
+one needs a recreate, so a different size is refused rather than quietly
+ignored, with the remedy named: destroy then up - `crew-sandbox destroy`, then
+`crew-sandbox up` (or `run`) with the sizes wanted. `check` asserts the sizes:
+the guest phase reads the cpus, memory and disk Lima reports and compares them
+to `--cpus`/`--memory`/`--disk` (defaults 4, 6GiB, 30GiB), so a guest that
+drifted from what was asked for fails the gate instead of passing silently.
+
 ### What `down` and `destroy` do to the clone
 
 The clone lives on the guest's disk, like everything else the agent produces.
@@ -415,12 +433,12 @@ $ crew-sandbox check redteam --workspace /path/to/repo --redteam-log redteam.log
 ### What a run reports
 
 Every phase prints one line per assertion it reaches, so these counts are what a healthy
-run prints. With one expected tool and every input supplied, `check all` prints 93, or 95
+run prints. With one expected tool and every input supplied, `check all` prints 94, or 96
 when it is given `--repository` and the two extra `guest` assertions that adds:
 
 | Phase | Assertions | Needs |
 | --- | --- | --- |
-| `guest` | 15, +2 for `--repository` | a running guest; `--workspace` if one is mounted, or `--repository` for the repository-mode case |
+| `guest` | 16, +2 for `--repository` | a running guest; `--workspace` if one is mounted, or `--repository` for the repository-mode case |
 | `root` | 10 | a running guest |
 | `toolchain` | 3 + one per `--expected-tools` name | `--expected-tools` |
 | `proxy` | 10 | a running guest; starts its own keyless proxy |

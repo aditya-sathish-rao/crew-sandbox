@@ -29,6 +29,12 @@ writable=${CREW_WRITABLE:-false}
 # on the guest's own disk. The guest phase asserts on it when the operator says the
 # guest was used that way.
 repository=${CREW_REPOSITORY:-}
+# The sizes the guest must report, as Lima reports them: a cpu count and two byte
+# counts. cmdCheck parses --cpus/--memory/--disk (and their environment spellings)
+# into these; the defaults are the embedded definition's 4 cpus, 6GiB and 30GiB.
+cpus=${CREW_CPUS:-4}
+memory_bytes=${CREW_MEMORY_BYTES:-6442450944}
+disk_bytes=${CREW_DISK_BYTES:-32212254720}
 expected_tools=${CREW_EXPECTED_TOOLS:-}
 # The adversarial transcript, and the repositories its push attempt aims at.
 redteam_log=${CREW_REDTEAM_LOG:-}
@@ -230,6 +236,23 @@ flunk() {
   fail=1
 }
 
+# assert_vm_sizes: the guest reports the sizes it was created with, and only the
+# host can read that report - from inside, memory and disk are the guest's own
+# accounting. Asked for one thing and created with another is drift: a guest
+# someone resized or recreated by hand passes every other assertion here while
+# holding less (or more) than the operator asked for. Sizes are fixed at
+# creation, so a mismatch is fixed by destroy then up, which is what the
+# failure line says.
+assert_vm_sizes() {
+  local got_cpus got_memory got_disk
+  read -r got_cpus got_memory got_disk <<<"$(limactl list "$name" --format '{{.CPUs}} {{.Memory}} {{.Disk}}' 2>/dev/null || true)"
+  if [[ "$got_cpus" == "$cpus" && "$got_memory" == "$memory_bytes" && "$got_disk" == "$disk_bytes" ]]; then
+    pass "the guest reports ${cpus} cpus, ${memory_bytes} bytes of memory and ${disk_bytes} bytes of disk"
+  else
+    flunk "the guest reports the requested sizes (asked for ${cpus} cpus, ${memory_bytes} bytes of memory, ${disk_bytes} bytes of disk; got ${got_cpus:-nothing} cpus, ${got_memory:-nothing} bytes of memory, ${got_disk:-nothing} bytes of disk; sizes are fixed at creation, so destroy then up to change them)"
+  fi
+}
+
 # free_host_port: the first port in a short range nothing on the host is using.
 # The probe publishes a guest listener on the host loopback if the boundary is
 # broken, so the port has to be free here or the test would prove nothing.
@@ -397,6 +420,7 @@ wait_for_proxy() {
 phase_guest() {
   require_host_tools limactl curl lsof nc || return 1
   require_vm || return 1
+  assert_vm_sizes
   local rc=0
   stage "$self_dir/guest.sh" crew-guest-checks.sh || return 1
   printf '\nphase 1: the guest\n'
