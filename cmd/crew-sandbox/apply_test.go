@@ -90,6 +90,27 @@ func TestApplySwitchesTheConsumerFlakeAndVerifiesItLanded(t *testing.T) {
 	}
 }
 
+func TestApplyRefusesAGuestWithAMountItDidNotAskFor(t *testing.T) {
+	// Apply fetches and activates a remote flake as agent; doing that inside a
+	// guest that retains a persistent writable host mount (created by an
+	// earlier `up --workspace DIR --writable`) would run activation with a
+	// host-code-execution path open and no opt-in. Apply enforces the same
+	// mount check run/up enforce, so it refuses before nix runs.
+	fakeLimactl(t, `{"location":"/tmp/leak","mountPoint":"/tmp/leak","writable":true}`)
+	nixLog, _ := stubNix(t)
+
+	err := run([]string{"apply", "--flake", "github:example/fleet#agent@aarch64-linux"})
+	if err == nil {
+		t.Fatal("apply succeeded inside a guest carrying a writable mount it did not ask for")
+	}
+	if !strings.Contains(err.Error(), "mounts cannot be added") {
+		t.Fatalf("apply error = %v, want the mount refusal", err)
+	}
+	if _, statErr := os.Stat(nixLog); !os.IsNotExist(statErr) {
+		t.Fatalf("a refused apply still reached nix in the guest (log stat err = %v)", statErr)
+	}
+}
+
 func TestApplyFailsWhenTheSwitchDidNotLand(t *testing.T) {
 	// A flake that exits 0 without importing the guest module produces none of
 	// the files activation owes the guest. Apply must say so, not report a

@@ -115,7 +115,12 @@ func cmdApply(ctx context.Context, args []string) error {
 	defer releaseGuest(lock)
 
 	g := lima.Guest{Name: *name}
-	if err := g.StartForAttach(); err != nil {
+	// Start, not StartForAttach: apply is scripted activation like run/up, not
+	// the operator's interactive session, so it enforces the mount check those
+	// commands enforce. A guest created with a persistent (especially writable)
+	// host mount must refuse here rather than fetch and activate a flake inside
+	// it without the mount opt-in that created the mount.
+	if err := g.Start(); err != nil {
 		return err
 	}
 
@@ -144,6 +149,11 @@ func cmdApply(ctx context.Context, args []string) error {
 // shell as the agent account: the pi configuration files, a resolving git
 // identity, and each expected tool under the Nix store. It returns the guest's
 // own report lines so the operator sees the evidence, not only the verdict.
+//
+// Existence, not freshness: it does not compare generation identities, so on
+// an already-applied guest a switch that produces nothing still passes because
+// the previous generation's files remain - the same limitation SECURITY.md
+// states for the gates.
 func verifyApplied(g lima.Guest, tools []string, flakeRef string) (string, error) {
 	var b strings.Builder
 	b.WriteString("fail=0\n")

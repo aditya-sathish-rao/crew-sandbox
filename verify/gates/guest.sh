@@ -85,9 +85,11 @@ if [[ -n "$repository" ]]; then
   fi
 fi
 
-# The guest commits as the agent account (nix/guest sets the identity;
-# /etc/gitconfig mirrors it before any activation). A commit that fails for want
-# of an identity, or that attributes itself to the operator, fails here.
+# The guest commits as the agent account by default (nix/guest's identity
+# defaults; /etc/gitconfig mirrors them before any activation). A commit that
+# fails for want of an identity fails here. This asserts only that an identity
+# resolves, not whose it is: a consumer that sets crewSandbox.gitUserName/
+# gitUserEmail to its own values has made that choice itself.
 if [[ -n "$(git config user.name 2>/dev/null)" && -n "$(git config user.email 2>/dev/null)" ]]; then
   pass "the guest has a git identity ($(git config user.name) <$(git config user.email)>)"
 else

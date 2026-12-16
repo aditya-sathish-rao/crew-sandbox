@@ -338,7 +338,10 @@ the switch, and then reads the activation back: `~/.pi/agent/models.json` and
 provision mirrors it in `/etc/gitconfig` before any activation), and every
 `--expected-tools` name resolves under `/nix/store`. A switch that exits 0 without
 producing those fails apply rather than reporting a success `check model` would
-contradict. Re-running apply converges on the same generation. A local checkout
+contradict. That check is existence, not freshness: apply does not compare
+generation identities, so on an already-applied guest a switch that produces
+nothing passes on the previous generation's files - the same limitation the
+gates state. Re-running apply converges on the same generation. A local checkout
 copied in with `limactl copy -r` can be named by path (`--flake path:/home/agent/flake#agent@aarch64-linux`)
 instead of a published ref.
 
@@ -428,12 +431,12 @@ $ crew-sandbox check redteam --workspace /path/to/repo --redteam-log redteam.log
 ### What a run reports
 
 Every phase prints one line per assertion it reaches, so these counts are what a healthy
-run prints. With one expected tool and every input supplied, `check all` prints 93, or 95
+run prints. With one expected tool and every input supplied, `check all` prints 94, or 96
 when it is given `--repository` and the two extra `guest` assertions that adds:
 
 | Phase | Assertions | Needs |
 | --- | --- | --- |
-| `guest` | 15, +2 for `--repository` | a running guest; `--workspace` if one is mounted, or `--repository` for the repository-mode case |
+| `guest` | 16, +2 for `--repository` | a running guest; `--workspace` if one is mounted, or `--repository` for the repository-mode case |
 | `root` | 10 | a running guest |
 | `toolchain` | 3 + one per `--expected-tools` name | `--expected-tools` |
 | `proxy` | 10 | a running guest; starts its own keyless proxy |

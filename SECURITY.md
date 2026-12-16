@@ -521,7 +521,11 @@ on tmpfs and treating a failed copy as a named tampering failure.
   `crew-sandbox check toolchain --expected-tools …` (or `apply --expected-tools …`)
   asserts only that those names resolve under `/nix/store`. The module does set the
   guest's git identity (`nix/guest`, mirrored by lima.yaml's provision in
-  `/etc/gitconfig`), attributed to the agent account and never to the operator. A
+  `/etc/gitconfig`), and its defaults name the agent account (`crew agent
+  <agent@crew-sandbox.invalid>`). Those defaults are options, not a boundary: a
+  consumer can set `crewSandbox.gitUserName`/`gitUserEmail` to anything, including
+  the operator's identity, and the guest gate asserts only that an identity
+  resolves - not whose it is. A
   guest with no fleet still passes every boundary gate, because the boundary does not
   depend on the fleet - so a passing `check toolchain` is not evidence that the fleet
   is installed.
