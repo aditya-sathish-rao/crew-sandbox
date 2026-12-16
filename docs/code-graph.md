@@ -15,7 +15,7 @@ $ uv tool install "graphifyy[openai]"
 ```
 
 The `openai` extra is what lets graphify name communities through a model provider. The
-lookups below and `graphify update` are local: no key and no API spend.
+lookups below and the regeneration recipe below are local: no key and no API spend.
 
 ## Lookups
 
@@ -47,39 +47,32 @@ an answer: follow the nodes it names into the source.
 
 ## Refreshing it
 
-`graphify update .` from the repo root re-extracts the code files whose content changed,
-reclusters, and rewrites `graph.json` and `GRAPH_REPORT.md`. It is the local AST pass only,
-so it costs no API calls and needs no key - run it in the same commit as any change to
-`cmd/`, `internal/`, `verify/`, `nix/guest/*.json` or `.github/`.
+Do not refresh the committed graph with `graphify update .`. In a clone without
+graphify's local state, update does not only re-extract changed code: the
+`manifest.json` that records what was extracted last time is gitignored, so with no
+manifest to compare against it re-scans everything it classifies, markdown included,
+rather than only the files that changed. That is how a committed code-only graph
+drifts back into a much larger graph full of document nodes.
+
+Refresh it with the two-step rebuild below, in the same commit as any change to
+`cmd/`, `internal/`, `verify/`, `nix/guest/*.json` or `.github/`. Run it from the repo
+root in a checkout named `crew-sandbox` (the report title comes from the directory
+name), with graphify's gitignored local state (`manifest.json`, caches and `.graphify_*`
+files under `graphify-out/`) removed and no existing `graph.json`, `GRAPH_REPORT.md`
+or `graph.html` left in place, so the extraction starts fresh:
 
 ```console
-$ graphify update .
-```
-
-`graphify update` keeps the existing community labels. When the clustering itself has to be
-rebuilt (a rename that moves symbols between communities, or labels that no longer describe
-their members), re-cluster explicitly:
-
-```console
-$ graphify cluster-only .            # reclusters and relabels through the model provider
-$ graphify cluster-only . --no-label # reclusters, keeps the labels already in graph.json
-```
-
-Either form also rewrites `graphify-out/graph.html`, the interactive view. It is not
-committed - 309 KB of regenerable output that pulls vis-network from a CDN - so it is
-ignored by `.gitignore` along with graphify's caches, its `manifest.json`, its
-`.graphify_*` state and its dated regeneration backups. Only `graph.json` and
-`GRAPH_REPORT.md` are in git.
-
-To throw the extraction away and rebuild all of it from the sources (still local, still no
-API cost):
-
-```console
-$ graphify extract . --code-only
+$ uvx --from 'graphifyy==0.9.118' graphify extract . --code-only
+$ uvx --from 'graphifyy==0.9.118' graphify cluster-only . --no-viz
 ```
 
 `--code-only` is what keeps this graph about code: without it graphify also indexes
-markdown, and a README edit would change the graph.
+markdown, and a README edit would change the graph. The first step is the local AST
+pass; the second reclusters and rewrites `GRAPH_REPORT.md` and the community labels
+in `graph.json`. Neither needs a key or API spend. `--no-viz` skips `graph.html`, the
+interactive view - it is not committed either, and is ignored by `.gitignore` along
+with graphify's caches, its manifest and its dated regeneration backups. Only
+`graph.json` and `GRAPH_REPORT.md` are in git.
 
 ## Is it stale?
 
@@ -91,7 +84,8 @@ Two fields say what the committed graph was built from:
 Compare the first against `git rev-parse HEAD`. They will not match in the commit that
 carries the regeneration itself, because a commit cannot contain its own hash: the graph is
 built from `HEAD`, then committed on top of it. Any other mismatch means code moved after
-the graph did, and the next change to those files should carry a `graphify update .`.
+the graph did, and the next change to those files should carry a regeneration with
+the recipe above.
 
 ## What it does not cover
 
